@@ -1,0 +1,29 @@
+myTVBox — HarmonyOS NEXT 智慧屏 TVBox 客户端
+Copyright (C) 2026 cubacupa (@cubacupa)
+
+本项目按 GNU GPL 第 3 版（GPL-3.0-only）发布，无任何担保。许可证全文见 LICENSE。
+
+本项目包含或改编自第三方作品，它们各自保留版权与许可：
+
+  Marco Movie（https://github.com/Pilipala9919/MarcoMovie）
+  Copyright (C) 2026 Pilipala
+  GPL-3.0-only
+    entry/src/main/resources/rawfile/catpaw/ 下的适配器与运行时脚本
+    （drpy-*.cjs / drpy-core.js / drpy_host.js 等）取自 Marco Movie 的脚本宿主，
+    并为本工程的嵌入式 QuickJS host 做了修改。修改点见 THIRD_PARTY_NOTICES.md。
+
+  dr_py（https://github.com/hjdhnx/dr_py）
+  LGPL-3.0-only
+    drpy 运行时上游，未改动的原始来源与校验值见
+    entry/src/main/resources/rawfile/catpaw/drpy-provenance.json。
+    按 LGPL-3.0 第 3 条，本工程整体以 GPL-3.0-only 发布。
+
+  QuickJS（https://bellard.org/quickjs/，quickjs-ng fork）
+  MIT
+    entry/src/main/cpp/quickjs/
+
+完整清单与各自的许可证副本位置见 THIRD_PARTY_NOTICES.md。
+
+本程序是播放工具，不附带、不推荐任何视听内容、内容订阅、配置地址、
+账号或付费服务；使用者需自行取得合法授权的内容与配置。
+本许可证不授予任何商标或品牌的使用许可。
