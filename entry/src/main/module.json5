@@ -5,7 +5,8 @@
     "description": "$string:module_desc",
     "mainElement": "EntryAbility",
     "deviceTypes": [
-      "tv"
+      "tv",
+      "tablet"
     ],
     "deliveryWithInstall": true,
     "installationFree": false,
@@ -26,6 +27,9 @@
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        // 平板/手机上也要按 TV 版式铺开：从第一帧就锁横屏，
+        // 否则启动瞬间会先按竖屏窄宽排版再转过来，画面会闪一下
+        "orientation": "landscape",
         "skills": [
           {
             "entities": [
