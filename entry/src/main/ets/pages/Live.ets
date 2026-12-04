@@ -11,6 +11,7 @@ import { EpgStore, EpgNowNext, EpgProg } from '../utils/EpgStore';
 import { LiveCfg } from '../model/TvBoxModels';
 import { SideNav } from '../components/SideNav';
 import { LivePreview } from '../components/LivePreview';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 const VIEW_FAV: number = 0;
 const VIEW_ALL: number = 1;
@@ -678,6 +679,7 @@ struct Live {
     .padding({ left: 16, right: 16 })
     .borderRadius(8)
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = key; })
     .onBlur(() => { this.focusId = ''; })
     .onClick(onTap)
@@ -715,6 +717,7 @@ struct Live {
         .backgroundColor(idx === this.groupIdx ? '#1FFF8A3D'
           : (this.focusId === ('gd-' + idx) ? '#1AFFFFFF' : Color.Transparent))
         .focusable(true)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onFocus(() => { this.focusId = 'gd-' + idx; })
         .onBlur(() => { this.focusId = ''; })
         .onClick(() => {
@@ -980,6 +983,7 @@ struct Live {
     .border({ width: this.focusIdx === idx ? 1 : 0, color: '#FF8A3D' })
     .id('live-ch-' + idx)
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .defaultFocus(idx === 0)
     .onFocus(() => {
       this.focusId = 'c-' + idx;
@@ -1019,6 +1023,7 @@ struct Live {
     .backgroundColor(on ? '#FF8A3D' : '#10FFFFFF')
     .border({ width: 1, color: this.focusId === urlKey ? '#FFD9BC' : (on ? '#FF8A3D' : '#1AFFFFFF') })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = urlKey; })
     .onBlur(() => { this.focusId = ''; })
     .onClick(onTap)
@@ -1040,6 +1045,7 @@ struct Live {
     .backgroundColor(on ? '#FF8A3D' : '#10FFFFFF')
     .border({ width: 1, color: this.focusId === urlKey ? '#FFD9BC' : (on ? '#FF8A3D' : '#1AFFFFFF') })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = urlKey; })
     .onBlur(() => { this.focusId = ''; })
     .onClick(onTap)
@@ -1177,6 +1183,7 @@ struct Live {
                 .border({ width: 1, color: this.focusId === 'groupdrop' ? '#FFD9BC'
                   : (this.showGroups ? '#FF8A3D' : '#1AFFFFFF') })
                 .focusable(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                 .onFocus(() => { this.focusId = 'groupdrop'; })
                 .onBlur(() => { this.focusId = ''; })
                 .onClick(() => { this.showGroups = !this.showGroups; })
@@ -1222,6 +1229,7 @@ struct Live {
                 .textAlign(TextAlign.Center)
                 .margin({ top: 10 })
                 .focusable(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                 .onClick(() => { router.replaceUrl({ url: 'pages/Settings' }).catch(() => {}); })
             }
             .width('100%')
@@ -1253,6 +1261,7 @@ struct Live {
                 .backgroundColor('#16FFFFFF')
                 .textAlign(TextAlign.Center)
                 .focusable(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                 .onClick(() => {
                   LiveSrcProbe.reset();
                   if (this.okLives.length > 0) {
@@ -1287,6 +1296,7 @@ struct Live {
                   .textAlign(TextAlign.Center)
                   .margin({ top: 10 })
                   .focusable(true)
+                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                   .onClick(() => {
                     this.viewMode = VIEW_ALL;
                     this.focusIdx = 0;

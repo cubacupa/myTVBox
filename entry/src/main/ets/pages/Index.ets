@@ -20,6 +20,7 @@ import { DoubanAuth } from '../utils/DoubanAuth';
 import { KazumiRuleApi, KazumiRule } from '../utils/KazumiRuleApi';
 import { RuleCategory, categoriesFor } from '../utils/RuleCategories';
 import { QualityProbe } from '../utils/QualityProbe';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /**
  * 点播首页（TVBox 形态）：
@@ -1380,6 +1381,7 @@ struct Index {
     .backgroundColor(this.hot(id) ? '#1C1D25' : '#12FFFFFF')
     .border({ width: this.hot(id) ? 1.5 : 1, color: this.hot(id) ? '#FFD9BC' : '#22FFFFFF' })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = id; })
     .onBlur(() => { this.clearHot(id); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? id : ''; })
@@ -1417,6 +1419,7 @@ struct Index {
       color: (this.hot('sites') || this.showSites) ? '#FFD9BC' : '#22FFFFFF'
     })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'sites'; })
     .onBlur(() => { this.clearHot('sites'); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'sites' : ''; })
@@ -1441,6 +1444,7 @@ struct Index {
       ? { radius: 22, color: '#59FF8A3D', offsetX: 0, offsetY: 6 }
       : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'T' + c.type_id; })
     .onBlur(() => { this.clearHot('T' + c.type_id); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'T' + c.type_id : ''; })
@@ -1466,6 +1470,7 @@ struct Index {
         : (this.hot('S' + c.type_id) ? '#2EFFFFFF' : Color.Transparent)
     })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'S' + c.type_id; })
     .onBlur(() => { this.clearHot('S' + c.type_id); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'S' + c.type_id : ''; })
@@ -1530,6 +1535,7 @@ struct Index {
       : (this.hot(id) ? '#1AFFFFFF' : '#0DFFFFFF'))
     .border({ width: 1, color: this.pillOn(id) ? Color.Transparent : (this.hot(id) ? '#2EFFFFFF' : Color.Transparent) })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = id; })
     .onBlur(() => { this.clearHot(id); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? id : ''; })
@@ -1561,6 +1567,7 @@ struct Index {
     .border({ width: 1, color: '#73FF8A3D' })
     .margin({ left: 12 })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'lock'; })
     .onBlur(() => { this.clearHot('lock'); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'lock' : ''; })
@@ -1749,6 +1756,7 @@ struct Index {
             .backgroundColor('#FF8A3D')
             .textAlign(TextAlign.Center)
             .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => { router.replaceUrl({ url: 'pages/Settings' }).catch(() => {}); })
         }
         .width('100%')
@@ -1845,6 +1853,7 @@ struct Index {
                       color: s.key === this.siteKey ? '#73FF8A3D' : Color.Transparent
                     })
                     .focusable(true)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'st_' + s.key : ''; })
                     .onClick(() => { this.switchSite(s); })
                   Text(this.mySiteLabel(s))
@@ -1855,6 +1864,7 @@ struct Index {
                     .borderRadius(11)
                     .margin({ left: 6 })
                     .focusable(true)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'cl_' + s.key : ''; })
                     .onClick(() => { this.toggleMySite(s); })
                 }
@@ -1903,6 +1913,7 @@ struct Index {
               .borderRadius(18)
               .backgroundColor('#1FFFFFFF')
               .focusable(true)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
               .onClick(() => { this.resetFilters(); })
               Row() {
                 Text('关闭')
@@ -1915,6 +1926,7 @@ struct Index {
               .backgroundColor('#FF8A3D')
               .margin({ left: 10 })
               .focusable(true)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
               .onClick(() => { this.showFilter = false; })
             }
             .width('100%')
@@ -1939,6 +1951,7 @@ struct Index {
                           .borderRadius(11)
                           .margin({ right: 9, bottom: 9 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.pickFilter(gi, v); })
                       }, (v: FilterValue) => g.key + '_' + v.v + '_' + v.n)
                     }

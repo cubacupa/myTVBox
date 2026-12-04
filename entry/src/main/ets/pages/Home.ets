@@ -17,6 +17,7 @@ import { NetDiskLogin } from '../utils/NetDiskLogin';
 import { PinStore } from '../utils/PinStore';
 import { DoubanFeed, FeedItem } from '../utils/DoubanFeed';
 import { SideNav } from '../components/SideNav';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /**
  * 影视盒 · 首页
@@ -1151,6 +1152,7 @@ struct Home {
           .borderRadius(17)
           .backgroundColor('#14FFFFFF')
           .focusable(true)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
           .onClick(() => { this.closeMatch(); })
       }
       .width('100%')
@@ -1176,6 +1178,7 @@ struct Home {
                 .backgroundColor('#14FFFFFF')
                 .border({ width: 1, color: '#22FFFFFF' })
                 .focusable(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                 .onClick(() => { this.trySite(s); })
             }, (s: SiteCfg) => 'ms' + s.key)
           }
@@ -1479,6 +1482,7 @@ struct Home {
         .shadow({ radius: 26, color: '#66FF7833', offsetX: 0, offsetY: 10 })
         .id('hero-play')
         .focusable(true)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onFocus(() => { this.focusId = 'hero-play'; })
         .onBlur(() => { this.clearHot('hero-play'); })
         .onHover((isHover: boolean) => { this.hoverId = isHover ? 'hero-play' : ''; })
@@ -1505,6 +1509,7 @@ struct Home {
           .backgroundColor('#16FFFFFF')
           .border({ width: 1, color: '#2EFFFFFF' })
           .focusable(true)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
           .onFocus(() => { this.focusId = 'hero-fav'; })
           .onBlur(() => { this.clearHot('hero-fav'); })
           .onHover((isHover: boolean) => { this.hoverId = isHover ? 'hero-fav' : ''; })
@@ -1553,6 +1558,7 @@ struct Home {
         .backgroundColor(this.hot('shuffle') ? '#242530' : '#12FFFFFF')
         .border({ width: 1, color: this.hot('shuffle') ? '#FFD9BC' : '#22FFFFFF' })
         .focusable(true)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onFocus(() => { this.focusId = 'shuffle'; })
         .onBlur(() => { this.clearHot('shuffle'); })
         .onHover((isHover: boolean) => { this.hoverId = isHover ? 'shuffle' : ''; })
@@ -1654,6 +1660,7 @@ struct Home {
     }
     .width(132)
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'p-' + idx; })
     .onBlur(() => { this.clearHot('p-' + idx); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'p-' + idx : ''; })
@@ -1747,6 +1754,7 @@ struct Home {
     }
     .width(150)
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'm-' + rowIdx + '-' + idx; })
     .onBlur(() => { this.clearHot('m-' + rowIdx + '-' + idx); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'm-' + rowIdx + '-' + idx : ''; })
@@ -1916,6 +1924,7 @@ struct Home {
         .backgroundColor(this.hot('search') ? '#A61C1620' : '#80000000')
         .border({ width: 1, color: this.hot('search') ? '#FFD9BC' : '#4DFFFFFF' })
         .focusable(true)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onFocus(() => { this.focusId = 'search'; })
         .onBlur(() => { this.clearHot('search'); })
         .onHover((isHover: boolean) => { this.hoverId = isHover ? 'search' : ''; })
@@ -1946,6 +1955,7 @@ struct Home {
             .backgroundColor('#FF8A3D')
             .textAlign(TextAlign.Center)
             .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => { router.pushUrl({ url: 'pages/Settings' }).catch(() => {}); })
         }
         .width('100%')

@@ -18,6 +18,7 @@ import { MkvTracks, MkvTrack } from '../utils/MkvTracks';
 import { AppState } from '../utils/AppState';
 import { SniffWeb } from '../components/SniffWeb';
 import { sniffer } from '../utils/WebSniffer';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TVBoxPlayer';
@@ -2906,6 +2907,7 @@ struct Player {
     // 指向式遥控器不需要焦点，但保留 focusable + onKeyEvent：
     // 换成带方向键的普通遥控器时按键逻辑可以立刻生效
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .defaultFocus(true)
     .id('playerRoot')
     .onAppear(() => {

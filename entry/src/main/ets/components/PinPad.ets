@@ -5,8 +5,9 @@
  * 软键盘还会盖掉整屏。这里直接给一块 3×4 数字键盘，方向键 / 灵犀遥控都点得到，
  * 输满 4 位立刻校验——对了直接解锁，不用再点一次「确认」。
  */
-const KEYS: string[] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'clear', '0', 'cancel'];
+import { PRESS_OPACITY } from '../utils/UiFx';
 
+const KEYS: string[] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'clear', '0', 'cancel'];
 @Component
 export struct PinPad {
   /** 正确的 4 位 PIN */
@@ -86,6 +87,7 @@ export struct PinPad {
     .backgroundColor(this.active(k) ? '#FF8A3D' : '#12FFFFFF')
     .id('pk-' + k)
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => {
       this.focusId = 'pk-' + k;
     })

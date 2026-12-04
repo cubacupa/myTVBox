@@ -1,4 +1,5 @@
 import { router } from '@kit.ArkUI';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /**
  * 侧边导航（88px 极窄玻璃栏）。
@@ -174,6 +175,7 @@ export struct SideNav {
       }
     })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.navFocus = i; })
     .onBlur(() => { if (this.navFocus === i) { this.navFocus = -1; } })
     .onHover((isHover: boolean) => { this.navHover = isHover ? i : -1; })

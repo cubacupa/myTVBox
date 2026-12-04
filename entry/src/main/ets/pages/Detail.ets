@@ -18,6 +18,7 @@ import { RatingStore } from '../utils/RatingStore';
 import { PosterStore } from '../utils/PosterStore';
 import { ImageCache } from '../utils/ImageCache';
 import { PlayProgress } from '../utils/PlayProgress';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 interface DetailParams {
   key: string;
@@ -766,6 +767,7 @@ struct Detail {
       color: this.lastEp === ep.name ? '#8CFF8A3D' : '#1AFFFFFF'
     })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'ep-' + idx; })
     .onBlur(() => { this.focusId = ''; })
     .border({
@@ -823,6 +825,7 @@ struct Detail {
             .borderRadius(26)
             .backgroundColor('#16FFFFFF')
             .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => { router.back(); })
             // 这条分享可能只是这个站点的资源没了，同名的片子别的站多半还有
             Row() {
@@ -835,6 +838,7 @@ struct Detail {
             .borderRadius(26)
             .backgroundColor('#FF8A3D')
             .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
               router.pushUrl({ url: 'pages/Search', params: { kw: this.name } });
             })
@@ -863,6 +867,7 @@ struct Detail {
             .backgroundColor('#16FFFFFF')
             .border({ width: 1, color: this.focusId === 'back' ? '#FFD9BC' : '#24FFFFFF' })
             .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onFocus(() => { this.focusId = 'back'; })
             .onBlur(() => { this.focusId = ''; })
             .onClick(() => { router.back(); })
@@ -993,6 +998,7 @@ struct Detail {
                 .shadow({ radius: 28, color: '#5CFF7833', offsetX: 0, offsetY: 12 })
                 .id('detail-play')
                 .focusable(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                 .defaultFocus(true)
                 .onFocus(() => { this.focusId = 'play'; })
                 .onBlur(() => { this.focusId = ''; })
@@ -1021,6 +1027,7 @@ struct Detail {
                 .backgroundColor('#16FFFFFF')
                 .border({ width: 1, color: this.focusId === 'fav' ? '#FFD9BC' : '#2EFFFFFF' })
                 .focusable(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                 .onFocus(() => { this.focusId = 'fav'; })
                 .onBlur(() => { this.focusId = ''; })
                 .onClick(() => { this.toggleFav(); })

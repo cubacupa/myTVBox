@@ -1,6 +1,7 @@
 import { AbilityConstant, UIAbility, Want, ConfigurationConstant } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'MovieBox';
@@ -33,9 +34,17 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'Failed to load the content. Cause: %{public}s', JSON.stringify(err) ?? '');
         return;
       }
-      // TV 大屏：强制横屏，并隐藏状态栏，给视频/海报最大可用空间
+      // TV 大屏：强制横屏，并隐藏状态栏，给视频/海报最大可用空间。
+      // 平板不能照抄：沉浸式全屏会让内容压到系统手势条底下，而 TV 没有手势条。
+      // 所以只在电视上开全屏，平板上交给系统留出状态栏与导航条的位置。
+      const isTv: boolean = deviceInfo.deviceType === 'tv';
       windowStage.getMainWindow().then((win: window.Window) => {
-        win.setPreferredOrientation(window.Orientation.LANDSCAPE);
+        win.setPreferredOrientation(window.Orientation.LANDSCAPE).catch((e: Error) => {
+          hilog.error(DOMAIN, TAG, 'setOrientation failed: %{public}s', e.message);
+        });
+        if (!isTv) {
+          return;
+        }
         win.setWindowLayoutFullScreen(true).catch((e: Error) => {
           hilog.error(DOMAIN, TAG, 'setFullScreen failed: %{public}s', e.message);
         });

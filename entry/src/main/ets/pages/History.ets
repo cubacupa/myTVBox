@@ -8,6 +8,7 @@ import { VodItem } from '../model/VodItem';
 import { PinStore } from '../utils/PinStore';
 import { SideNav } from '../components/SideNav';
 import { PinPad } from '../components/PinPad';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /**
  * 播放历史。
@@ -268,6 +269,7 @@ struct History {
         : (this.pillWarn(id) ? '#73FF8A3D' : (this.hot(id) ? '#FFD9BC' : '#22FFFFFF'))
     })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = id; })
     .onBlur(() => { this.clearHot(id); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? id : ''; })
@@ -371,6 +373,7 @@ struct History {
     }
     .width(172)
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'c' + idx; })
     .onBlur(() => { this.clearHot('c' + idx); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'c' + idx : ''; })

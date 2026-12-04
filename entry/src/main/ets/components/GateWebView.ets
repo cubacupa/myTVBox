@@ -1,6 +1,7 @@
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { gateWeb } from '../utils/GateWeb';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /** 网络层排查：hdc shell hilog | grep TVBOX_GATE */
 function gateNet(msg: string): void {
@@ -127,6 +128,7 @@ export struct GateWebView {
             .backgroundColor('#22FFFFFF')
             .border({ width: 1, color: '#2AFFFFFF' })
             .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
               gateWeb.cancel();
               this.onCancel();

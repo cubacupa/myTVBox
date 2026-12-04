@@ -12,6 +12,7 @@ import { SideNav } from '../components/SideNav';
 import { FileStore } from '../utils/FileStore';
 import { PinStore } from '../utils/PinStore';
 import { QualityProbe } from '../utils/QualityProbe';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 const F_HIST: string = 'tvbox_search_history.json';
 const HIST_MAX: number = 20;
@@ -506,6 +507,7 @@ struct SearchPage {
       color: this.pillAccent(id) ? Color.Transparent : (this.hot(id) ? '#FFD9BC' : '#22FFFFFF')
     })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = id; })
     .onBlur(() => { this.clearHot(id); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? id : ''; })
@@ -539,6 +541,7 @@ struct SearchPage {
     })
     .margin({ right: 8, bottom: 10 })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.focusId = 'h' + idx; })
     .onBlur(() => { this.clearHot('h' + idx); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'h' + idx : ''; })
@@ -562,6 +565,7 @@ struct SearchPage {
     .backgroundColor(this.confirmClear ? '#22FF8A3D' : Color.Transparent)
     .margin({ top: 6 })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onClick(() => {
       if (!this.confirmClear) {
         this.confirmClear = true;

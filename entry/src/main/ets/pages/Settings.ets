@@ -17,6 +17,7 @@ import { pushServer } from '../utils/PushServer';
 import { loadRuleSite } from '../utils/KazumiRuleApi';
 import { QrView } from '../components/QrView';
 import { SideNav } from '../components/SideNav';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /**
  * 设置页配色。与首页 / 收藏 / 历史同一套：近黑底 + 琥珀高亮，
@@ -1096,6 +1097,7 @@ struct Settings {
                           .padding({ left: 12, right: 12, top: 8, bottom: 8 })
                           .backgroundColor('#2A1B0C').borderRadius(9).margin({ left: 10 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.useSavedAsVod(a); })
                       }
                       if (this.liveOwn && a.url === this.liveAddr) {
@@ -1109,6 +1111,7 @@ struct Settings {
                           .padding({ left: 12, right: 12, top: 8, bottom: 8 })
                           .backgroundColor('#12210F').borderRadius(9).margin({ left: 8 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.useSavedAsLive(a); })
                       }
                       // 内置配置改不了名、也删不掉（它不在磁盘地址簿里，删了会立刻回来）
@@ -1118,12 +1121,14 @@ struct Settings {
                           .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                           .backgroundColor('#232530').borderRadius(9).margin({ left: 8 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.openRename(a); })
                         Text('删除')
                           .fontSize(13).fontColor('#FF9A9A')
                           .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                           .backgroundColor('#232530').borderRadius(9).margin({ left: 6 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.delSaved(a); })
                       }
                     }
@@ -1177,6 +1182,7 @@ struct Settings {
                     .borderRadius(12)
                     .margin({ bottom: 8 })
                     .focusable(true)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                     .onClick(() => { this.useRepoUrl(r.name, r.url); })
                   }, (r: RepoScanResult, idx: number) => idx + '|' + r.url)
                 }
@@ -1362,6 +1368,7 @@ struct Settings {
                       }
                       .layoutWeight(1)
                       .focusable(true)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                       .onClick(() => { this.useSite(s); })
 
                       // Default 自己的站才谈得上「删除」（删的是内置/自己收录的）；
@@ -1373,6 +1380,7 @@ struct Settings {
                           .backgroundColor('#2A1719').borderRadius(9)
                           .margin({ left: 8 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.delMySite(s); })
                       } else if (this.isCollected(s.api ?? '')) {
                         Text('已收录')
@@ -1387,6 +1395,7 @@ struct Settings {
                           .backgroundColor('#2A1B0C').borderRadius(9)
                           .margin({ left: 8 })
                           .focusable(true)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                           .onClick(() => { this.collectSite(s); })
                       }
                     }

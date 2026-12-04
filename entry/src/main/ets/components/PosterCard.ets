@@ -3,6 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { RatingStore } from '../utils/RatingStore';
 import { PosterStore } from '../utils/PosterStore';
 import { ImageCache } from '../utils/ImageCache';
+import { PRESS_OPACITY } from '../utils/UiFx';
 
 /** 豆瓣图床直连会被当盗链回 403，这类地址必须先在本地落一份 */
 function needLocalPic(u: string): boolean {
@@ -351,6 +352,7 @@ export struct PosterCard {
     })
     .animation({ duration: 130 })
     .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onFocus(() => { this.isFocused = true; })
     .onBlur(() => { this.isFocused = false; })
     .onHover((isHover: boolean) => { this.isHover = isHover; })
