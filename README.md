@@ -304,7 +304,7 @@ entry/src/main/ets/
 本工程完全免费开源，没有广告、没有内购、也没有任何功能锁。如果它正好帮到了你，
 可以请作者喝杯咖啡——**全凭自愿，捐不捐都能用全部功能**。
 
-<img src="entry/src/main/resources/base/media/wechat_reward.png" alt="微信赞赏码" width="240">
+![微信赞赏码](entry/src/main/resources/base/media/wechat_reward.png)
 
 微信扫码即可，金额随意。谢谢。
 
