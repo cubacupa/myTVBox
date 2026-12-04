@@ -10,7 +10,7 @@
  * ConfigStore.fetchConfigText 会拦下这个前缀，直接返回 text()，不发网络请求。
  *
  * 直播同理：`builtin://live` 这条地址只在你自己把直播源塞进 Default 时才有内容，
- * 工程里不预置任何频道表（原版曾内置一份日/港/台名单，开源版已剔除）。
+ * 工程里不预置任何频道表。
  */
 export class BuiltinConfig {
   static readonly URL: string = 'builtin://default';
@@ -43,7 +43,7 @@ export class BuiltinConfig {
 
   /**
    * 直播频道表的文件名约定：如果打包时往 resources/rawfile/live_builtin.m3u
-   * 放一份自己的频道表，EntryAbility.onCreate 会读进 liveTextCache，
+   * 放一份自己的频道表，ConfigStore 启动时会读进 liveTextCache，
    * liveM3u() 就直接返回它。没放这个文件时读失败，返回空串（直播页就是空列表）。
    */
   static readonly LIVE_RAWFILE: string = 'live_builtin.m3u';
@@ -67,10 +67,19 @@ export class BuiltinConfig {
   private static extras: string[] = [];
 
   /**
-   * rawfile 读进来的直播文本。EntryAbility.onCreate 里通过 setLiveText 灌入。
+   * rawfile 读进来的直播文本。ConfigStore 启动时通过 setLiveText 灌入。
    * 开源版不随包附带频道表，正常情况下这里一直是空串。
    */
   private static liveTextCache: string = '';
+
+  /**
+   * 「被从 Default 移除的内置站」清单。
+   *
+   * 内置站写在代码里、不落盘，光靠 MySitesStore 的收集清单删不掉，所以要有这份黑名单。
+   * 开源版没有内置站（BUILTIN_APIS 为空），这套机制保留只是为了让 MySitesStore /
+   * 设置页的调用点不用分叉，实际永远是空数组、不起作用。
+   */
+  private static removedApis: string[] = [];
 
   static setLiveText(text: string): void {
     BuiltinConfig.liveTextCache = text ?? '';
@@ -93,15 +102,33 @@ export class BuiltinConfig {
     return (url ?? '').trim() === BuiltinConfig.URL;
   }
 
+  static setRemovedApis(keys: string[]): void {
+    BuiltinConfig.removedApis = keys ?? [];
+  }
+
+  /** 归一化 api：去首尾空白、转小写、去结尾斜杠，与 MySitesStore.normApi 一致 */
+  static normApi(api: string): string {
+    let s: string = (api ?? '').trim().toLowerCase();
+    while (s.length > 0 && s.charAt(s.length - 1) === '/') {
+      s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
+
+  static isRemoved(api: string): boolean {
+    const key: string = BuiltinConfig.normApi(api);
+    return key.length > 0 && BuiltinConfig.removedApis.indexOf(key) >= 0;
+  }
+
   /** 内置站 + 用户收集的站，拼成一份完整配置文本 */
   static text(): string {
-    let body: string = '';
+    const parts: string[] = [];
     for (const p of BuiltinConfig.extras) {
       if (p.length > 0) {
-        body += (body.length > 0 ? ',' : '') + p;
+        parts.push(p);
       }
     }
-    return BuiltinConfig.HEAD + body + BuiltinConfig.TAIL;
+    return BuiltinConfig.HEAD + parts.join(',') + BuiltinConfig.TAIL;
   }
 
   /** Default 里现在有没有站点（首页空态用它给提示） */

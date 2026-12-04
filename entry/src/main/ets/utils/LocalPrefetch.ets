@@ -2,6 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { PlayHeaders } from './PlayHeaders';
 
 /**
  * 直链 mp4 的本地预取。
@@ -21,12 +22,31 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TVBoxPrefetch';
 
-/** 首块：下完这块就起播 */
-const BOOT_BYTES: number = 30 * 1024 * 1024;
+/**
+ * 首块：下完这块就起播。
+ * 这个值不能太小。本地文件是「先按总长度撑开、未下载区全零」的稀疏文件，
+ * 播放器一旦读到零区就把「读不动」当成文件结束（实测首块 10MB 时，
+ * 播到第 17 秒直接报 completed，而片子有 21.8 分钟）。
+ * AVPlayer 的 preferredBufferDuration 设的是 20 秒，码率 1.96MB/s，
+ * 也就是它要预读约 40MB —— 起播缓冲必须 ≥ 预读量才安全，否则必踩零区。
+ */
+const BOOT_BYTES: number = 40 * 1024 * 1024;
 /** 首块分几趟拉：每趟一个请求，进度条才有变化（请求数多一个也远不到限流阈值） */
 const BOOT_STEP: number = 10 * 1024 * 1024;
+/**
+ * 首趟探测只拉这么多：够看清头 4 字节（HLS 清单 / MKV / MP4）就行。
+ * 原来第一趟就拉 10MB，慢速网盘（实测 260KB/s）要白等 38 秒才发现
+ * 拿来的是 m3u8 清单，纯属浪费。
+ */
+const PROBE_BYTES: number = 512 * 1024;
 /** 后续每块：块越大请求次数越少，越不容易撞 CDN 的请求次数限制 */
 const CHUNK_BYTES: number = 24 * 1024 * 1024;
+/**
+ * 文件尾块。非 faststart 封装的 mp4 把 moov（容器索引）压在文件末尾
+ * （典型：ftyp + free + 巨大 mdat + moov），不下这一块播放器就解析不了容器，
+ * 报 5400106 CONTAINER_ERR unsupport container format type。8MB 覆盖常见 moov。
+ */
+const TAIL_BYTES: number = 8 * 1024 * 1024;
 /** 缓存目录最多留几个文件 */
 const KEEP_FILES: number = 2;
 /** 单块失败后的重试次数（CDN 限流时等窗口过去再要） */
@@ -35,6 +55,9 @@ const CHUNK_RETRY: number = 4;
 class PrefetchTask {
   url: string = '';
   path: string = '';
+  /** 尾块起始偏移与长度，-1 表示没拉尾块（moov 在文件头部或文件太小） */
+  tailStart: number = -1;
+  tailLen: number = 0;
   /** 文件总字节数，0 表示还没问出来 */
   total: number = 0;
   /** 从 0 开始连续下载到的位置；播放器 seek 到它之前的位置都不用等 */
@@ -92,13 +115,26 @@ export class LocalPrefetch {
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'mkdir failed: %{public}s', (e as Error).message);
     }
-    t.path = dir + '/' + LocalPrefetch.hashOf(url) + '.mp4';
+    // 缓存文件名只按「去掉查询参数」的地址算：网盘的签名（sign / X-Amz-* / token）
+    // 每次取流都会变，用完整 URL 当键的话同一集每次进来都是新文件、从零重下。
+    t.path = dir + '/' + LocalPrefetch.hashOf(url.split('?')[0]) + '.mp4';
     // 同一集看过一遍就直读，不再发请求
     if (LocalPrefetch.isComplete(t.path)) {
       const size: number = fs.statSync(t.path).size;
       t.total = size;
       t.done = size;
       hilog.info(DOMAIN, TAG, 'cache hit, %{public}d bytes', size);
+      // 老版本缓存（含设备上已下完的那份）里 hev1 没改过，这里补一刀；
+      // 已经是 hvc1 的话 findAscii 找不到 hev1，直接跳过。
+      if (size > TAIL_BYTES * 2) {
+        t.fd = fs.openSync(t.path, fs.OpenMode.READ_WRITE).fd;
+        t.tailStart = size - TAIL_BYTES;
+        t.tailLen = TAIL_BYTES;
+        LocalPrefetch.patchHevcTag(t);
+        LocalPrefetch.closeFd(t);
+        t.tailStart = -1;
+        t.tailLen = 0;
+      }
       onBoot(size, size);
       return t.path;
     }
@@ -110,7 +146,7 @@ export class LocalPrefetch {
     // fd 要先开好：首块在 pull 里就直接写盘，不留一份 30MB 的内存副本
     t.fd = fs.openSync(t.path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC).fd;
 
-    const head: number = await LocalPrefetch.pull(t, 0, BOOT_STEP);
+    const head: number = await LocalPrefetch.pull(t, 0, PROBE_BYTES);
     if (t.cancelled) {
       LocalPrefetch.closeFd(t);
       throw new Error('cancelled');
@@ -129,6 +165,8 @@ export class LocalPrefetch {
       LocalPrefetch.task = null;
       throw new Error('hls playlist, not a video file');
     }
+    // MKV（EBML）没有 moov，尾部那块对它没用，别白下 8MB 还多等半分钟
+    const matroska: boolean = LocalPrefetch.isMatroska(t);
     if (t.total <= 0) {
       // 服务器没给 Content-Range：这一块就是全部，或者根本不知道有多长
       t.total = head;
@@ -137,6 +175,25 @@ export class LocalPrefetch {
       // 按总长度把文件撑到位，播放器 stat 到的就是完整大小；
       // 未下载区域是全零，正常顺序播放永远到不了那里（下载比播放快得多）
       fs.writeSync(t.fd, new ArrayBuffer(1), { offset: t.total - 1 });
+    }
+
+    // 非 faststart 封装的 mp4 把 moov（容器索引）压在文件末尾：
+    // ftyp + free + 巨大 mdat + moov。只下头部的话播放器解析不出容器，
+    // 报 5400106 CONTAINER_ERR unsupport container format type（实测百度网盘片源）。
+    // 所以先把尾块拉下来。必须放在「撑文件」之后——撑文件写的是最后一个字节。
+    if (!matroska && t.total > TAIL_BYTES * 2) {
+      const tailStart: number = t.total - TAIL_BYTES;
+      const tailGot: number = await LocalPrefetch.pull(t, tailStart, TAIL_BYTES);
+      if (tailGot > 0) {
+        t.tailStart = tailStart;
+        t.tailLen = tailGot;
+        hilog.info(DOMAIN, TAG, 'tail ready at %{public}d (%{public}d bytes)',
+          tailStart, tailGot);
+        // hev1 → hvc1：某些播放器只认 hvc1，否则报 5400106 不支持的容器
+        LocalPrefetch.patchHevcTag(t);
+      } else {
+        hilog.warn(DOMAIN, TAG, 'tail chunk failed, moov may be missing');
+      }
     }
 
     // 首块剩下的部分分趟拉，进度条才有东西可显示
@@ -196,6 +253,10 @@ export class LocalPrefetch {
     if (t === null) {
       return true;
     }
+    // 尾块是单独先下好的：seek 到文件末尾那段不需要等顺序下载追上
+    if (t.tailStart > 0 && pos >= t.tailStart) {
+      return true;
+    }
     const t0: number = Date.now();
     while (t.done < pos && !t.cancelled && !t.failed && Date.now() - t0 < timeoutMs) {
       await new Promise<void>((r: () => void) => {
@@ -229,10 +290,13 @@ export class LocalPrefetch {
 
   /** 顺序把剩余部分拉完 */
   private static async rest(t: PrefetchTask): Promise<void> {
+    // 尾块已经单独下好（t.tailStart 之后），中间的正文只需填到 tailStart 就够；
+    // 再填一遍尾块既费流量，还会把改好的 hvc1 tag 覆盖回去。
+    const fillEnd: number = t.tailStart > 0 ? t.tailStart : t.total;
     let guard: number = 0;
-    while (!t.cancelled && t.done < t.total && guard < 400) {
+    while (!t.cancelled && t.done < fillEnd && guard < 400) {
       guard++;
-      const want: number = Math.min(CHUNK_BYTES, t.total - t.done);
+      const want: number = Math.min(CHUNK_BYTES, fillEnd - t.done);
       const got: number = await LocalPrefetch.pull(t, t.done, want);
       if (t.cancelled) {
         break;
@@ -243,6 +307,10 @@ export class LocalPrefetch {
       }
       t.done += got;
       hilog.info(DOMAIN, TAG, 'filled %{public}d / %{public}d', t.done, t.total);
+    }
+    if (t.tailStart > 0) {
+      // 尾块已有数据：done 直接算到文件末尾，seek 到尾部的判断才不会误等
+      t.done = t.total;
     }
     LocalPrefetch.closeFd(t);
     if (t.done >= t.total) {
@@ -265,6 +333,24 @@ export class LocalPrefetch {
       }
       const v: Uint8Array = new Uint8Array(b);
       return v[0] === 0x23 && v[1] === 0x45 && v[2] === 0x58 && v[3] === 0x54;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 头 4 字节是 EBML 魔数（1A 45 DF A3）：MKV / WebM，没有 moov，不需要尾块 */
+  private static isMatroska(t: PrefetchTask): boolean {
+    if (t.fd < 0) {
+      return false;
+    }
+    try {
+      const b: ArrayBuffer = new ArrayBuffer(4);
+      const n: number = fs.readSync(t.fd, b, { offset: 0, length: 4 });
+      if (n < 4) {
+        return false;
+      }
+      const v: Uint8Array = new Uint8Array(b);
+      return v[0] === 0x1a && v[1] === 0x45 && v[2] === 0xdf && v[3] === 0xa3;
     } catch (e) {
       return false;
     }
@@ -293,6 +379,67 @@ export class LocalPrefetch {
   }
 
   /**
+   * 把 stsd 里的 hev1 改成 hvc1。
+   *
+   * hev1 / hvc1 都是 HEVC，但参数集放法不同：hvc1 要求 VPS/SPS/PPS 全写在
+   * sample entry 的 hvcC 里，hev1 允许随帧携带。部分播放器（含本机实测的
+   * AVPlayer）只认 hvc1，遇到 hev1 直接报 5400106 unsupport container format type。
+   * 这个文件的 hvcC 里三个参数集齐全，改成 hvc1 是语义等价的。
+   *
+   * 只改尾块内存里的那 4 个字节再写回，不动别处。
+   */
+  private static patchHevcTag(t: PrefetchTask): void {
+    if (t.tailStart < 0 || t.tailLen <= 0 || t.fd < 0) {
+      return;
+    }
+    try {
+      const buf: ArrayBuffer = new ArrayBuffer(t.tailLen);
+      const n: number = fs.readSync(t.fd, buf, { offset: t.tailStart, length: t.tailLen });
+      if (n <= 0) {
+        return;
+      }
+      const v: Uint8Array = new Uint8Array(buf);
+      // 从 moov 里找 stsd → 第一个 sample entry 的 4 字节类型
+      const moovAt: number = LocalPrefetch.findAscii(v, 'moov', 0, n);
+      if (moovAt < 0) {
+        return;
+      }
+      const stsdAt: number = LocalPrefetch.findAscii(v, 'stsd', moovAt, n);
+      if (stsdAt < 0) {
+        return;
+      }
+      const hevAt: number = LocalPrefetch.findAscii(v, 'hev1', stsdAt, n);
+      if (hevAt < 0) {
+        return;
+      }
+      // 只认紧跟在 stsd 之后的第一个 entry（后面还可能跟 mp4a 音轨，无需动）
+      v[hevAt] = 0x68;      // h
+      v[hevAt + 1] = 0x76;  // v
+      v[hevAt + 2] = 0x63;  // c
+      v[hevAt + 3] = 0x31;  // 1
+      fs.writeSync(t.fd, buf, { offset: t.tailStart, length: n });
+      hilog.info(DOMAIN, TAG, 'patch hev1 -> hvc1 at %{public}d', t.tailStart + hevAt);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'patch tag failed: %{public}s', (e as Error).message);
+    }
+  }
+
+  /** 在字节数组的 [from, to) 里找 4 字节 ASCII 标记，返回相对偏移 */
+  private static findAscii(v: Uint8Array, tag: string, from: number, to: number): number {
+    const c0: number = tag.charCodeAt(0);
+    const c1: number = tag.charCodeAt(1);
+    const c2: number = tag.charCodeAt(2);
+    const c3: number = tag.charCodeAt(3);
+    const end: number = Math.min(to, v.length) - 4;
+    for (let i = Math.max(0, from); i <= end; i++) {
+      if (v[i] === c0 && v[i + 1] === c1 && v[i + 2] === c2 && v[i + 3] === c3) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
    * 取一段并写盘，返回实际拿到的字节数。
    */
   private static async pull(t: PrefetchTask, start: number, want: number): Promise<number> {
@@ -316,9 +463,18 @@ export class LocalPrefetch {
       const req: http.HttpRequest = http.createHttp();
       try {
         const end: number = start + want - 1;
+        const hdr: Record<string, string> = { 'Range': 'bytes=' + start + '-' + end };
+        // 网盘直链认 UA / Cookie / Referer，缺一个就是 403，跟限流长得一样
+        const extra: Record<string, string> | null = PlayHeaders.get(t.url);
+        if (extra !== null) {
+          const keys: string[] = Object.keys(extra);
+          for (const k of keys) {
+            hdr[k] = extra[k];
+          }
+        }
         const opt: http.HttpRequestOptions = {
           method: http.RequestMethod.GET,
-          header: { 'Range': 'bytes=' + start + '-' + end } as Record<string, string>,
+          header: hdr,
           expectDataType: http.HttpDataType.ARRAY_BUFFER,
           usingCache: false,
           connectTimeout: 20000,

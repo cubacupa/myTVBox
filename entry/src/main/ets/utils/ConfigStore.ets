@@ -8,6 +8,7 @@ import { ConfigDecoder } from './ConfigDecoder';
 import { ApiStore, SavedApi } from './ApiStore';
 import { BuiltinConfig } from './BuiltinConfig';
 import { MySitesStore } from './MySitesStore';
+import { GuardSite } from './GuardSite';
 import { TvBoxConfig, SiteCfg, RepoCfg, RepoScanResult, LiveCfg } from '../model/TvBoxModels';
 
 /**
@@ -37,15 +38,15 @@ export class ConfigStore {
     if (AppState.loaded) {
       return;
     }
-    // 如果打包时往 resources/rawfile/live_builtin.m3u 放了一份频道表，这里读进内存。
+    // 内置直播列表存在 rawfile（一千多条源，不能内联进代码）。
     // 在 init 里读是因为：只有这里有 context，而 LiveApi 是纯静态类拿不到资源管理器；
     // 也放不进 EntryAbility —— 它是 .ts，ArkTS 不允许 .ts 反引 .ets。
-    // 开源版默认不带这个文件，读失败是正常情况，直播页就是空列表。
+    // 读失败不致命，BuiltinConfig.liveM3u() 会退回内联的那 27 条日港台。
     try {
       const raw: Uint8Array = ctx.resourceManager.getRawFileContentSync(BuiltinConfig.LIVE_RAWFILE);
       BuiltinConfig.setLiveText(util.TextDecoder.create('utf-8').decodeToString(raw));
     } catch (e) {
-      // 没放频道表：不提示，直播页显示空列表
+      AppState.err = '内置直播列表读取失败：' + (e as Error).message;
     }
     // 先把自己收集的站点灌进内置 Default，下面取 BuiltinConfig.text() 时才带得上
     MySitesStore.init(ctx);
@@ -434,6 +435,9 @@ export class ConfigStore {
       return;
     }
     AppState.cfg = cfg;
+    // 多仓订阅的插件地址在顶层 spider 里，站点自己不带 jar；
+    // 这一句必须在 usableSites() 之前，否则整份订阅都会被判成不可用
+    GuardSite.setPluginUrl(cfg.spider);
     // 直播源没单独设过地址时，跟着点播配置走
     if (!AppState.hasOwnLive()) {
       AppState.lives = cfg.lives;

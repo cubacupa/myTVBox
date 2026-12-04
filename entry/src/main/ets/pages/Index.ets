@@ -19,6 +19,7 @@ import { PinPad } from '../components/PinPad';
 import { DoubanAuth } from '../utils/DoubanAuth';
 import { KazumiRuleApi, KazumiRule } from '../utils/KazumiRuleApi';
 import { RuleCategory, categoriesFor } from '../utils/RuleCategories';
+import { QualityProbe } from '../utils/QualityProbe';
 
 /**
  * 点播首页（TVBox 形态）：
@@ -110,7 +111,9 @@ struct Index {
   @State tops: VodClass[] = [];      // 一级分类（type_pid 为 0）
   @State subs: VodClass[] = [];      // 当前一级下的二级分类
   @State curTop: string = '';        // 当前一级分类 id
-  @State items: VodItem[] = [];
+  @Watch('onItemsChange') @State items: VodItem[] = [];
+  /** site_key:vod_id → 实测档位，探测回来整份替换触发卡片重绘 */
+  @State qualityMap: Map<string, string> = new Map<string, string>();
   @State curClass: string = '';
   @State page: number = 1;
   @State pageCount: number = 1;
@@ -329,6 +332,25 @@ struct Index {
         this.loadAll();
       }
     }
+  }
+
+  /** 列表一到位就排队探画质；排序/分页会重复触发，QualityProbe 自己按 key 去重 */
+  onItemsChange(): void {
+    let site: SiteCfg | null = null;
+    for (const s of AppState.usableSites()) {
+      if (s.key === this.siteKey) {
+        site = s;
+        break;
+      }
+    }
+    if (site === null) {
+      return;
+    }
+    QualityProbe.enqueue(site, this.items, (key: string, label: string) => {
+      const m: Map<string, string> = new Map<string, string>(this.qualityMap);
+      m.set(key, label);
+      this.qualityMap = m;
+    });
   }
 
   aboutToAppear(): void {
@@ -1262,11 +1284,12 @@ struct Index {
   }
 
   private goDetail(item: VodItem): void {
+    const id: string = String(item.vod_id);
     const site = AppState.currentSite;
     const key = item.site_key ? item.site_key : (site !== null ? site.key : '');
     router.pushUrl({
       url: 'pages/Detail',
-      params: { key: key, vodId: String(item.vod_id), name: item.vod_name, pic: item.vod_pic }
+      params: { key: key, vodId: id, name: item.vod_name, pic: item.vod_pic }
     }).catch(() => {});
   }
 
@@ -1449,6 +1472,47 @@ struct Index {
     .onClick(() => { this.switchClass(c); })
   }
 
+  /** 海报墙 */
+  @Builder
+  posterWall() {
+    Stack({ alignContent: Alignment.BottomStart }) {
+      Grid(this.gridScroller) {
+        ForEach(this.items, (item: VodItem) => {
+          GridItem() {
+            PosterCard({
+              item: item,
+              cardW: 172,
+              cardH: 258,
+              quality: this.qualityMap.get(QualityProbe.keyOf(this.siteKey, String(item.vod_id))) ?? '',
+              onSelect: () => this.goDetail(item)
+            })
+          }
+        }, (item: VodItem) => String(item.site_key ? item.site_key : '') + '_' + String(item.vod_id))
+      }
+      .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr')
+      .columnsGap(16)
+      .rowsGap(20)
+      .padding({ left: 44, right: 36, top: 14, bottom: 26 })
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .cachedCount(6)
+      .onReachEnd(() => { this.loadMore(); })
+
+      // 翻页提示：加载下一批时给个明确的在跑的信号
+      if (this.loading && this.items.length > 0) {
+        Row({ space: 8 }) {
+          LoadingProgress().width(16).height(16).color('#FF8A3D')
+          Text('正在加载更多…')
+            .fontSize(12)
+            .fontColor('#8E8E9A')
+        }
+        .padding({ left: 44, bottom: 12 })
+      }
+    }
+    .layoutWeight(1)
+    .height('100%')
+  }
+
   /** 排序 / 方向 / 解锁这一排小胶囊 */
   @Builder
   miniPill(id: string, label: string, accent: boolean) {
@@ -1598,9 +1662,7 @@ struct Index {
         }
         .margin({ left: 12 })
 
-        // 解锁入口**固定在这一行的最右端**：原来它跟着「受限项在一级还是二级」两头跑，
-        // 有时挂在一级分类行、有时挤到二级分类行末尾，看起来位置飘忽。
-        // 现在不管当前分类下有没有受限项，入口永远在同一个位置。
+        // 解锁入口固定在这一行的最右端，不管受限项在一级还是二级
         if (this.lockTotal() > 0 && this.pin.length > 0) {
           this.lockChip()
         }
@@ -1710,39 +1772,7 @@ struct Index {
             .width('100%')
             .padding({ left: 44, top: 8 })
         }
-        Grid(this.gridScroller) {
-          ForEach(this.items, (item: VodItem) => {
-            GridItem() {
-              PosterCard({
-                item: item,
-                cardW: 172,
-                cardH: 258,
-                onSelect: () => this.goDetail(item)
-              })
-            }
-          }, (item: VodItem) => String(item.site_key ? item.site_key : '') + '_' + String(item.vod_id))
-        }
-        .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr')
-        .columnsGap(16)
-        .rowsGap(20)
-        // 左 44 + 右 36 = 1112，正好 6×172 + 5×16，卡片与栅格严丝合缝
-        .padding({ left: 44, right: 36, top: 14, bottom: 26 })
-        .layoutWeight(1)
-        .scrollBar(BarState.Off)
-        .cachedCount(6)
-        .onReachEnd(() => { this.loadMore(); })
-
-        // 翻页提示：加载下一批时给个明确的在跑的信号
-        if (this.loading && this.items.length > 0) {
-          Row({ space: 8 }) {
-            LoadingProgress().width(16).height(16).color('#FF8A3D')
-            Text('正在加载更多…')
-              .fontSize(12)
-              .fontColor('#8E8E9A')
-          }
-          .width('100%')
-          .padding({ left: 44, bottom: 10 })
-        }
+        this.posterWall()
       }
     }
     .width('100%')

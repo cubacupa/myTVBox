@@ -1,5 +1,6 @@
 import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppState } from '../utils/AppState';
 import { SniffWeb } from '../components/SniffWeb';
 import { SiteApi } from '../utils/SiteApi';
@@ -10,12 +11,17 @@ import { RatingStore } from '../utils/RatingStore';
 import { SideNav } from '../components/SideNav';
 import { FileStore } from '../utils/FileStore';
 import { PinStore } from '../utils/PinStore';
+import { QualityProbe } from '../utils/QualityProbe';
 
 const F_HIST: string = 'tvbox_search_history.json';
 const HIST_MAX: number = 20;
+/** 聚合搜索同时最多跑几个站（盒子 4 核，8 条车道刚好铺满又不至于打爆站点） */
+const AGG_CONCURRENCY: number = 8;
+/** 聚合总预算：到点就不再等，慢站丢下 */
+const AGG_BUDGET_MS: number = 30000;
 
 /**
- * 搜索页：当前站点搜索，或聚合当前配置里所有可用站点（最多 8 个，避免长时间等待）。
+ * 搜索页：当前站点搜索，或聚合配置里全部可用站点（边搜边出，进详情页即中止）。
  *
  * 视觉跟其它页面一致：全屏渐变底 + 左侧 88 导航栏 + 34px 标题栏。
  * 主体左右分栏：左边固定一列放搜索历史 chip（本机沙箱持久化，最近用过的在最前），
@@ -26,6 +32,8 @@ const HIST_MAX: number = 20;
 struct SearchPage {
   @State wd: string = '';
   @State items: VodItem[] = [];
+  /** site_key:vod_id → 实测档位。换一张卡就整份替换，让 @Builder 拿到新值重绘 */
+  @State qualityMap: Map<string, string> = new Map<string, string>();
   @State loading: boolean = false;
   @State msg: string = '';
   @State agg: boolean = false;
@@ -37,6 +45,16 @@ struct SearchPage {
   /** 家长锁：设了 PIN 且没解锁时，搜索结果里敏感分类的片直接不出现 */
   @State pin: string = '';
   @State unlocked: boolean = false;
+  /** 聚合进度：正在搜第几个站 / 已搜完几个 / 一共几个，左侧历史区上方的状态行读它 */
+  @State scanAt: number = 0;
+  @State scanTotal: number = 0;
+  @State scanSite: string = '';
+  /** 上一轮搜完的收尾文案（「已搜 8 个站点 · 12 条结果」），新一轮开始时清掉 */
+  @State scanDone: string = '';
+  /** 搜索代次：进详情页、页面被盖住就 +1，正在跑的站点任务发现代次变了立刻收手 */
+  private gen: number = 0;
+  /** 搜索轮次：每点一次搜索 +1，用来把上一轮的收尾挡在新一轮之外 */
+  private searchId: number = 0;
 
   aboutToAppear(): void {
     this.wd = '';
@@ -48,6 +66,27 @@ struct SearchPage {
     this.history = this.readHistory(ctx);
     this.pin = PinStore.get(ctx);
     this.unlocked = PinStore.isVodUnlocked();
+    // 从详情页「换个站点找」跳进来：带片名直接聚合搜一遍
+    const p = router.getParams() as Record<string, Object> | undefined;
+    const kw: string = p !== undefined && typeof p.kw === 'string' ? p.kw as string : '';
+    if (kw.length > 0) {
+      this.agg = true;
+      this.wd = kw;
+      this.doSearch().catch(() => {});
+    }
+  }
+
+  /**
+   * 离开这一页就把正在跑的聚合搜索掐掉：用户已经在看别的片子了，
+   * 后台还挨个站点拉就是白烧流量和线程。
+   * aboutToDisappear 管页面销毁，onPageHide 管被详情页盖住（router 压栈不销毁本页）。
+   */
+  aboutToDisappear(): void {
+    this.gen++;
+  }
+
+  onPageHide(): void {
+    this.gen++;
   }
 
   /** 家长锁：搜索结果按分类名过滤（分类名缺失时按片名兜底，跟历史页一个口径） */
@@ -118,10 +157,101 @@ struct SearchPage {
 
   // ---------------- 搜索 ----------------
 
+  /**
+   * 这一批结果是不是「站点根本没搜、把最新更新当结果丢回来」。
+   *
+   * 判据是**整批零命中**：一条片名里都不含关键词。这种情况基本只有一个原因——
+   * 该站不认 `wd` 参数（醉影4K 就是这样：搜三体/花朵盛开/阿凡达返回的是同一批
+   * 最新 20 条）。单站只返回几条、其中一部分命中时不算，避免把别名/外文名的
+   * 正常结果误杀。
+   */
+  private irrelevant(items: VodItem[], wd: string): boolean {
+    if (items.length === 0) {
+      return false;
+    }
+    const w: string = wd.replace(/\s/g, '').toLowerCase();
+    if (w.length === 0) {
+      return false;
+    }
+    for (const it of items) {
+      const n: string = (it.vod_name ?? '').replace(/\s/g, '').toLowerCase();
+      if (n.indexOf(w) >= 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * 「直达」：分享类站点的搜索索引常常不全——详情页能打开，搜索接口里根本没这条。
+   * 这种情况下唯一的办法是手里有 id。所以搜索框额外认三种写法：
+   *   1. 详情页链接   http://xxx/index.php/vod/detail/id/492597.html
+   *   2. 站点#id     快影#492597
+   *   3. 纯数字 id   492597（用当前站）
+   * 认出来就直接跳详情，不走搜索。
+   */
+  private tryDirect(w: string): boolean {
+    let id: string = '';
+    let site: SiteCfg | null = null;
+    const all: SiteCfg[] = AppState.usableSites();
+    const mUrl: RegExpExecArray | null = /\/vod\/detail\/id\/(\d+)/i.exec(w);
+    const mTag: RegExpExecArray | null = /^(.{1,20}?)\s*[#＃]\s*(\d{3,})$/.exec(w);
+    // 纯数字门槛放到 5 位：1917 / 2012 这类数字片名不会被误判成 id
+    const mNum: RegExpExecArray | null = /^(\d{5,})$/.exec(w);
+    if (mUrl !== null) {
+      id = mUrl[1];
+      const mHost: RegExpExecArray | null = /^https?:\/\/([^\/]+)/i.exec(w);
+      if (mHost !== null) {
+        const host: string = mHost[1].toLowerCase();
+        for (const s of all) {
+          if (s.api.toLowerCase().indexOf(host) >= 0) {
+            site = s;
+            break;
+          }
+        }
+      }
+    } else if (mTag !== null) {
+      id = mTag[2];
+      const nm: string = mTag[1].trim();
+      for (const s of all) {
+        if (s.name === nm || s.name.indexOf(nm) >= 0) {
+          site = s;
+          break;
+        }
+      }
+      if (site === null) {
+        this.msg = '没有叫「' + nm + '」的站点';
+        return false;
+      }
+    } else if (mNum !== null) {
+      id = mNum[1];
+    } else {
+      return false;
+    }
+    if (site === null) {
+      site = AppState.currentSite;
+    }
+    if (site === null) {
+      this.msg = '没有可用的资源站';
+      return false;
+    }
+    // 跳走就等于这一轮搜索结束
+    this.gen++;
+    this.wd = '';
+    router.pushUrl({
+      url: 'pages/Detail',
+      params: { key: site.key, vodId: id, name: '', pic: '' }
+    }).catch(() => {});
+    return true;
+  }
+
   private async doSearch(): Promise<void> {
     const w = this.wd.trim();
     if (!w) {
       this.msg = '请输入关键词';
+      return;
+    }
+    if (this.tryDirect(w)) {
       return;
     }
     const ctx = getContext(this) as common.Context;
@@ -132,58 +262,205 @@ struct SearchPage {
     this.loading = true;
     this.msg = '';
     this.items = [];
+    this.qualityMap = new Map<string, string>();
+    this.scanDone = '';
+    this.scanAt = 0;
+    this.scanTotal = 0;
+    this.scanSite = '';
+    // 两个号各管一件事，别混：
+    //   searchId —— 每轮搜索 +1。旧一轮的收尾不许动新一轮的界面（换关键词时最容易撞）；
+    //   gen      —— 取消信号。进详情页 / 页面被盖住 / 退后台时 +1，在跑的站点任务看到就收手。
+    this.searchId++;
+    const myId: number = this.searchId;
+    this.gen++;
+    const gen: number = this.gen;
+    const onQuality = (key: string, label: string): void => {
+      const m: Map<string, string> = new Map<string, string>(this.qualityMap);
+      m.set(key, label);
+      this.qualityMap = m;
+    };
+    let hidden: number = 0;
+    let failed: number = 0;
+    let done: number = 0;
+    let finalized: boolean = false;
+    let budgetHit: boolean = false;
+    let timer: number = -1;
+    const skipped: string[] = [];
+    /** 收尾只做一次：正常搜完、或是到点收网，都从这里出去 */
+    const finish = (): void => {
+      if (finalized) {
+        return;
+      }
+      finalized = true;
+      if (timer >= 0) {
+        clearTimeout(timer);
+      }
+      if (this.searchId !== myId) {
+        return;
+      }
+      this.loading = false;
+      if (this.gen !== gen) {
+        this.scanDone = '已停止 · 已搜 ' + done + ' 个站点';
+        return;
+      }
+      if (skipped.length > 0) {
+        this.msg = '已跳过不支持搜索：' + skipped.join('、');
+      }
+      if (this.items.length === 0) {
+        // 全部站点都被判成「不认关键词」时，那条 skipped 提示比
+        // 「没有搜到结果」更有用（用户得知道为什么），别让它被覆盖
+        this.msg = this.msg.length > 0
+          ? this.msg + ' · 没搜到相关结果'
+          : (hidden > 0 ? '结果已按家长锁隐藏，解锁后可见'
+            : '没有搜到结果 · 可粘贴详情页链接或「站点#id」直达');
+      }
+      if (budgetHit) {
+        this.scanDone = '已搜 ' + done + '/' + this.scanTotal + ' 站 · ' +
+          this.items.length + ' 条 · 超时收网';
+      } else if (failed > 0) {
+        this.scanDone = '已搜 ' + this.scanTotal + ' 站 · ' + this.items.length + ' 条 · ' +
+          failed + ' 站失败';
+      } else {
+        this.scanDone = '已搜 ' + this.scanTotal + ' 站 · ' + this.items.length + ' 条';
+      }
+    };
     try {
       if (this.agg) {
         // 网页模式规则要在隐藏 WebView 里真跑页面，一个站就能拖十几秒，
         // 聚合时跳过；关掉聚合单独搜这个站才有结果
         const all = AppState.usableSites();
-        const sites: SiteCfg[] = [];
+        const cur = AppState.currentSite;
+        const targets: SiteCfg[] = [];
+        // 当前站排最前：用户多半是在这个站的片单里点到搜索的，它最可能有片
+        if (cur !== null && !SiteApi.isWebRule(cur)) {
+          targets.push(cur);
+        }
         for (const s of all) {
-          if (!SiteApi.isWebRule(s)) {
-            sites.push(s);
+          if (SiteApi.isWebRule(s)) {
+            continue;
           }
-        }
-        const limit = sites.length > 8 ? 8 : sites.length;
-        for (let i = 0; i < limit; i++) {
-          try {
-            const r = await SiteApi.search(sites[i], w, 1);
-            for (const it of r.items) {
-              it.site_key = sites[i].key;
-            }
-            this.items = this.items.concat(r.items);
-          } catch (e) {
-            // 单个站点失败不影响聚合
+          if (cur !== null && s.key === cur.key) {
+            continue;
           }
+          targets.push(s);
         }
-      } else {
-        const site = AppState.currentSite;
-        if (site === null) {
+        this.scanTotal = targets.length;
+        if (targets.length === 0) {
           this.msg = '没有可用的资源站';
-          this.loading = false;
           return;
         }
-        const r = await SiteApi.search(site, w, 1);
-        for (const it of r.items) {
-          it.site_key = site.key;
+        // 8 条车道并发：一个站卡死只浪费它自己那条，其余照跑；谁先回来谁的结果先上屏。
+        // 总预算 30 秒到点收网，慢站直接丢下（socket 读掐不断，只能不理它）。
+        let next: number = 0;
+        const lane = async (): Promise<void> => {
+          while (true) {
+            if (this.gen !== gen || finalized) {
+              return;
+            }
+            const i: number = next;
+            if (i >= targets.length) {
+              return;
+            }
+            next = i + 1;
+            const s: SiteCfg = targets[i];
+            try {
+              const r = await SiteApi.search(s, w, 1);
+              if (this.gen !== gen || finalized) {
+                return;
+              }
+              // 不认关键词的站点直接跳过，别把最新更新混进搜索结果
+              if (this.irrelevant(r.items, w)) {
+                skipped.push(s.name);
+              } else {
+                const got: VodItem[] = [];
+                for (const it of r.items) {
+                  it.site_key = s.key;
+                  if (this.allowed(it)) {
+                    got.push(it);
+                  } else {
+                    hidden++;
+                  }
+                }
+                if (got.length > 0) {
+                  // 一个站搜完就并一批进列表：先出来的先能点，不用等全场搜完
+                  this.items = this.items.concat(got);
+                  RatingStore.warm(got);
+                  QualityProbe.enqueueGroups(all, got, onQuality);
+                }
+              }
+            } catch (e) {
+              failed++;
+              hilog.warn(0x0000, 'TVBOX_SEARCH', '%{public}s',
+                '聚合失败 ' + s.key + '：' + (e as Error).message);
+            }
+            if (this.gen !== gen || finalized) {
+              return;
+            }
+            done++;
+            this.scanAt = done;
+          }
+        };
+        timer = setTimeout(() => {
+          if (this.gen !== gen || finalized) {
+            return;
+          }
+          budgetHit = true;
+          finish();
+        }, AGG_BUDGET_MS);
+        const lanes: Promise<void>[] = [];
+        const width: number = targets.length < AGG_CONCURRENCY ? targets.length : AGG_CONCURRENCY;
+        for (let k = 0; k < width; k++) {
+          lanes.push(lane());
         }
-        this.items = r.items;
+        // 收尾交给 finish：不能在这里 await，不然 30 秒到点也醒不过来
+        Promise.all(lanes).then(() => finish()).catch(() => finish());
+        return;
       }
-      const rawN: number = this.items.length;
-      this.items = this.items.filter((it: VodItem) => this.allowed(it));
-      if (this.items.length === 0) {
-        this.msg = rawN > 0 ? '结果已按家长锁隐藏，解锁后可见' : '没有搜到结果，换个关键词或站点试试';
-      } else {
-        // 搜索结果同样参与评分补齐与海报刮削
-        RatingStore.warm(this.items);
+      const site = AppState.currentSite;
+      if (site === null) {
+        this.msg = '没有可用的资源站';
+        this.loading = false;
+        return;
       }
+      this.scanTotal = 1;
+      this.scanAt = 1;
+      this.scanSite = site.name;
+      const r = await SiteApi.search(site, w, 1);
+      if (this.gen !== gen) {
+        this.loading = false;
+        return;
+      }
+      if (this.irrelevant(r.items, w)) {
+        this.msg = '「' + site.name + '」搜不到关键词 · 打开聚合或换站';
+        this.scanDone = '已搜 1 个站点 · 0 条结果';
+        this.loading = false;
+        return;
+      }
+      const got: VodItem[] = [];
+      for (const it of r.items) {
+        it.site_key = site.key;
+        if (this.allowed(it)) {
+          got.push(it);
+        } else {
+          hidden++;
+        }
+      }
+      this.items = got;
+      if (got.length > 0) {
+        RatingStore.warm(got);
+        QualityProbe.enqueueGroups(AppState.usableSites(), got, onQuality);
+      }
+      this.scanDone = '已搜 1 个站点 · ' + got.length + ' 条结果';
+      this.loading = false;
     } catch (e) {
       this.msg = '搜索失败：' + (e as Error).message;
-    } finally {
       this.loading = false;
     }
   }
 
   private goDetail(item: VodItem): void {
+    // 进详情页就等于「这一轮搜索到此为止」，剩下的站点不搜了
+    this.gen++;
     const site = AppState.currentSite;
     let key = item.site_key ? item.site_key : '';
     if (!key && site !== null) {
@@ -301,6 +578,32 @@ struct SearchPage {
   @Builder
   historyPane() {
     Column() {
+      // 聚合进度：正在搜第几个站 / 搜完剩一句汇总。搜的过程中结果一片片长出来，
+      // 光看右边的卡片不知道是搜完了还是在搜，这行就是给个「还在动」的交代。
+      if (this.scanTotal > 0) {
+        Row({ space: 6 }) {
+          if (this.loading) {
+            LoadingProgress()
+              .width(13)
+              .height(13)
+              .color('#FF8A3D')
+          }
+          Text(this.loading
+            ? (this.agg
+              ? ('正在搜 ' + this.scanAt + '/' + this.scanTotal + ' 站 · ' + this.items.length + ' 条')
+              : ('正在搜索 · ' + this.scanSite))
+            : this.scanDone)
+            .fontSize(12.5)
+            .fontColor(this.loading ? '#FFB58A' : '#7E7E8A')
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .margin({ bottom: 14 })
+      }
+
       Row() {
         Text('搜索历史')
           .fontSize(13)
@@ -358,7 +661,9 @@ struct SearchPage {
           .margin({ top: 14, left: 24 })
       }
 
-      if (this.loading) {
+      // 只有「还一条结果都没有」时才整块转圈；已经有结果就一边搜一边继续长新的，
+      // 半路把网格换成 loading 等于把用户刚看到的卡片擦掉
+      if (this.loading && this.items.length === 0) {
         Column() {
           LoadingProgress().width(44).height(44)
         }
@@ -385,6 +690,8 @@ struct SearchPage {
                 item: item,
                 cardW: 0,
                 cardH: 264,
+                quality: this.qualityMap.get(QualityProbe.keyOf(
+                  item.site_key ? item.site_key : '', String(item.vod_id))) ?? '',
                 onSelect: () => this.goDetail(item)
               })
             }

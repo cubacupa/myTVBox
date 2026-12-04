@@ -5,7 +5,7 @@
  * 客户端永远是一坨平的搜索结果。但这类站（尤其 MacCMS 系）自己在网页上有完整的
  * 分类和筛选：`/vodshow/{type}--------{page}---.html`，还带题材/地区/年份参数。
  *
- * 这里用「站点 → 分类列表」的映射把网页上现成的分类接回来：每个分类只要一个
+ * 这里用「站点 → 分类列表」的预设把网页上现成的分类接回来：每个分类只要一个
  * 地址模板（@page 换成页码）加四个 XPath（列表项 / 片名 / 详情链接 / 海报）。
  * 规则本身不用改，也不会被第三方规则覆盖。
  *
@@ -13,10 +13,6 @@
  *   1-----------        → 1--------2---        （无筛选）
  *   1---冒险--------    → 1---冒险-----2---    （带题材）
  *   1-日本----------    → 1-日本-------2---    （带地区）
- *
- * ⚠️ 开源版不预置任何站点：下面 PRESETS 是空的，所以规则站的分类入口默认不出现，
- * 只剩搜索。想接分类，照 RuleCategory 的结构自己填一条映射即可。本工程只做协议
- * 解析与播放，不附带、不推荐任何内容源。
  */
 
 export interface RuleCategory {
@@ -34,43 +30,137 @@ export interface RuleCategory {
   pic: string;
 }
 
-/** 站点指纹 → 分类列表。用域名子串匹配，换域名（.top/.com）也能命中。 */
-interface Preset {
-  /** 命中 baseURL 的子串（小写比较） */
-  host: string;
-  cats: RuleCategory[];
+/** 7sefun 的列表页结构：div.video.anim > a.video-wrapper > img.videoimg + div.video-name */
+const SEVEN_LIST: string = '//div[contains(@class,"video") and contains(@class,"anim")]';
+const SEVEN_NAME: string = '//div[@class="video-name"]';
+const SEVEN_HREF: string = '//a[@class="video-wrapper"]';
+const SEVEN_PIC: string = '//img[@class="videoimg"]';
+
+function seven(name: string, path: string): RuleCategory {
+  const c: RuleCategory = {
+    name: name,
+    url: 'https://www.7sefun.top/vodshow/' + path + '@page---.html',
+    list: SEVEN_LIST,
+    nameX: SEVEN_NAME,
+    href: SEVEN_HREF,
+    pic: SEVEN_PIC
+  };
+  return c;
 }
 
 /**
- * 预设表。开源版留空 —— 想启用就按下面这段结构补一条：
- *
- *   const MY_LIST: string = '//div[contains(@class,"video") and contains(@class,"anim")]';
- *   const MY_NAME: string = '//div[@class="video-name"]';
- *   const MY_HREF: string = '//a[@class="video-wrapper"]';
- *   const MY_PIC: string = '//img[@class="videoimg"]';
- *
- *   {
- *     host: 'example.com',
- *     cats: [
- *       { name: '电影', url: 'https://example.com/vodshow/1--------@page---.html',
- *         list: MY_LIST, nameX: MY_NAME, href: MY_HREF, pic: MY_PIC }
- *     ]
- *   }
- *
- * 注意 url 末尾的 `@page---`：第 1 页是空页码，拼出来正好是完整的短横位数。
+ * aafun（moonci.com）的列表页结构：
+ *   li.hl-list-item > a.hl-item-thumb[title|href|data-original] + div.hl-item-title a
+ * 分类走 /browse/{type}--------{page}---.html，第 1 页 page 段为空。
  */
-const PRESETS: Preset[] = [];
+const AAFUN_LIST: string = '//li[contains(@class,"hl-list-item")]';
+const AAFUN_NAME: string = '//div[contains(@class,"hl-item-title")]/a';
+const AAFUN_HREF: string = '//a[contains(@class,"hl-item-thumb")]';
+const AAFUN_PIC: string = '//a[contains(@class,"hl-item-thumb")]';
 
+function aafun(name: string, typeId: string): RuleCategory {
+  const c: RuleCategory = {
+    name: name,
+    url: 'https://www.moonci.com/browse/' + typeId + '--------@page---.html',
+    list: AAFUN_LIST,
+    nameX: AAFUN_NAME,
+    href: AAFUN_HREF,
+    pic: AAFUN_PIC
+  };
+  return c;
+}
+
+/** aafun 主分类：新番 / 番剧 / 剧场，id 取自首页导航的 /type/{id}.html */
+const AAFUN_CATS: RuleCategory[] = [
+  aafun('新番', '20'),
+  aafun('番剧', '21'),
+  aafun('剧场', '22')
+];
+
+/**
+ * LMM（lmm22.com）的列表页结构：div.video-img-box > div.img-box a[href^="/detail/"]
+ *   + img.lazyload[@data-src] + h6.title a
+ * 分类走 /type/{en}.html，第 1 页无后缀，第 N 页 /type/{en}_{N}.html，
+ * 所以模板用 `_@page`：第 1 页把整段去掉，第 N 页换成 _N。
+ */
+const LMM_LIST: string = '//div[contains(@class,"video-img-box")]';
+const LMM_NAME: string = '//h6[contains(@class,"title")]/a';
+const LMM_HREF: string = '//div[contains(@class,"img-box")]//a[@href]';
+const LMM_PIC: string = '//img[contains(@class,"lazyload")]';
+
+function lmm(name: string, slug: string): RuleCategory {
+  const c: RuleCategory = {
+    name: name,
+    url: 'https://www.lmm22.com/type/' + slug + '_@page.html',
+    list: LMM_LIST,
+    nameX: LMM_NAME,
+    href: LMM_HREF,
+    pic: LMM_PIC
+  };
+  return c;
+}
+
+/** LMM 主分类，slug 取自首页导航的 /type/{en}.html */
+const LMM_CATS: RuleCategory[] = [
+  lmm('番剧', 'dongman'),
+  lmm('日本动漫', 'ribendongman'),
+  lmm('国产动漫', 'guochandongman'),
+  lmm('欧美动漫', 'oumeidongman'),
+  lmm('动态漫画', 'dongtaiman'),
+  lmm('电影', 'dianying'),
+  lmm('日本特摄剧', 'teshepian'),
+  lmm('日本动画电影', 'ribendonghuadianying'),
+  lmm('国产动画电影', 'guochandonghuadianying'),
+  lmm('欧美动画电影', 'oumeidonghuadianying')
+];
+
+/**
+ * path 的前缀就是「短横去掉最后 3 个」的结果，所以模板末尾统一再补 `@page---`。
+ * 题材用百分号编码写死，避免不同平台 encodeURIComponent 的差异。
+ */
+const SEVEN_CATS: RuleCategory[] = [
+  seven('TV番剧', '1--------'),
+  seven('剧场电影', '2--------'),
+  seven('特摄剧', '4--------'),
+  seven('番剧·日本', '1-%E6%97%A5%E6%9C%AC-------'),
+  seven('番剧·异世界', '1---%E5%BC%82%E4%B8%96%E7%95%8C-----'),
+  seven('番剧·热血', '1---%E7%83%AD%E8%A1%80-----'),
+  seven('番剧·战斗', '1---%E6%88%98%E6%96%97-----'),
+  seven('番剧·奇幻', '1---%E5%A5%87%E5%B9%BB-----'),
+  seven('番剧·冒险', '1---%E5%86%92%E9%99%A9-----'),
+  seven('番剧·恋爱', '1---%E6%81%8B%E7%88%B1-----'),
+  seven('番剧·搞笑', '1---%E6%90%9E%E7%AC%91-----'),
+  seven('番剧·日常', '1---%E6%97%A5%E5%B8%B8-----'),
+  seven('番剧·科幻', '1---%E7%A7%91%E5%B9%BB-----'),
+  seven('番剧·校园', '1---%E6%A0%A1%E5%9B%AD-----'),
+  seven('番剧·治愈', '1---%E6%B2%BB%E6%84%88-----'),
+  seven('番剧·推理', '1---%E6%8E%A8%E7%90%86-----'),
+  seven('番剧·机战', '1---%E6%9C%BA%E6%88%98-----'),
+  seven('番剧·百合', '1---%E7%99%BE%E5%90%88-----'),
+  seven('番剧·后宫', '1---%E5%90%8E%E5%AE%AB-----'),
+  seven('番剧·穿越', '1---%E7%A9%BF%E8%B6%8A-----'),
+  seven('番剧·Netflix', '1---Netflix-----')
+];
+
+/** 站点指纹 → 分类列表。用域名子串匹配，换域名（.top/.com）也能命中。 */
 function presetsFor(baseURL: string): RuleCategory[] {
   const low: string = baseURL.toLowerCase();
-  for (const p of PRESETS) {
-    if (low.indexOf(p.host) >= 0) {
-      return p.cats;
-    }
+  if (low.indexOf('7sefun') >= 0) {
+    return SEVEN_CATS;
+  }
+  if (low.indexOf('moonci') >= 0 || low.indexOf('aafun') >= 0) {
+    return AAFUN_CATS;
+  }
+  if (low.indexOf('lmm22') >= 0 || low.indexOf('lmm85') >= 0) {
+    return LMM_CATS;
   }
   return [];
 }
 
+/**
+ * 取某个规则站的分类。规则没人声明分类时返回空数组，调用方据此隐藏入口。
+ * 地址优先用规则里的 baseURL，取不到就退回 searchURL 的主机名。
+ */
 /**
  * 取某个规则站的分类，地址用规则的 baseURL（取不到退回 searchURL 的主机名）。
  * 参数只收字符串：ArkTS 不支持结构化类型，直接传规则对象会编译不过。

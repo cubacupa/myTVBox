@@ -16,11 +16,6 @@ export interface VodItem {
   // 之前没声明导致被丢弃。豆瓣 ID 覆盖率约 88%，评分覆盖率约 23%（新片未开分）。
   vod_douban_id?: string | number;
   vod_douban_score?: string | number;
-  /**
-   * 备选搜索片名。按名刮削时逐个试，谁命中用谁。
-   * 采集站不需要填；网盘发布名（点分隔）与其目录名各有一半线索时才用得上。
-   */
-  vod_search_names?: string[];
   // 列表接口（ac=videolist）也会带这几个字段，主推位直接拿来做简介，
   // 不用为了几行字再请求一次详情
   vod_content?: string;
@@ -45,8 +40,17 @@ export interface VodDetail {
   // 详情接口同样会带豆瓣字段，补上用于海报/评分刮削
   vod_douban_id?: string | number;
   vod_douban_score?: string | number;
-  /** 备选搜索片名，见 VodItem 同名注释 */
-  vod_search_names?: string[];
+  // 苹果CMS 详情接口带的演职员，逗号分隔。Kazumi 规则站没有这两个字段，留空即可。
+  vod_actor?: string;
+  vod_director?: string;
+  /**
+   * 详情接口**原始**返回的 vod_play_url 是空的（网盘展开之前判定）。
+   *
+   * 用来区分两种「一条线路都没有」：
+   *   true  → 站点压根没给播放地址，多半藏在网页人机验证后面（盘库那种），才值得开浏览器去试；
+   *   false → 站点给了地址，只是分享链全失效被丢弃了（快影那种），开浏览器纯属白等。
+   */
+  playRawEmpty?: boolean;
 }
 
 // 单集

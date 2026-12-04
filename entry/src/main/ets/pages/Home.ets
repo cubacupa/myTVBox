@@ -1,18 +1,21 @@
 import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppState } from '../utils/AppState';
 import { ConfigStore } from '../utils/ConfigStore';
 import { SiteApi, VodListResult } from '../utils/SiteApi';
 import { VodItem, VodClass } from '../model/VodItem';
 import { SiteCfg } from '../model/TvBoxModels';
 import { MarkStore, VodMark } from '../utils/MarkStore';
-import { RatingStore } from '../utils/RatingStore';
+import { RatingStore, DoubanMeta } from '../utils/RatingStore';
 import { PosterStore } from '../utils/PosterStore';
 import { BackdropStore } from '../utils/BackdropStore';
 import { HttpUtil } from '../utils/HttpUtil';
 import { ImageCache } from '../utils/ImageCache';
 import { DoubanAuth } from '../utils/DoubanAuth';
+import { NetDiskLogin } from '../utils/NetDiskLogin';
 import { PinStore } from '../utils/PinStore';
+import { DoubanFeed, FeedItem } from '../utils/DoubanFeed';
 import { SideNav } from '../components/SideNav';
 
 /**
@@ -103,23 +106,14 @@ interface Shelf {
   marks: VodMark[];
 }
 
-/** 随机推荐批次的存放键（AppStorage，应用级） */
-const KEY_PICKS: string = 'homePicks';
+/** 豆瓣卡片的站点标记：点详情时据此走「先搜站点」这条路 */
+const DB_KEY: string = '@db';
 
-/**
- * 随机推荐的批次缓存：**App 启动后只抽一次**，之后进出首页都沿用这一批。
- *
- * 之前每进一次首页就重新抽，是因为侧栏走的是 router.replaceUrl：切到点播再回来，
- * 页面实例是新建的，@State 里的候选池自然没了，boot() 又抽了一轮。
- * 放**模块级变量**没用：实测 page 文件自身的模块会随页面一起销毁重建，变量跟着归零，
- * 所以存在 AppStorage 里 —— 它是整个 UI 实例一份，跨页面存活，进程重启才清空，
- * 正好等于「启动时抽一次」。
- * 只有两种情况会换：用户点「换一批」，或者换了站点（siteKey 不同）。
- * 存 JSON 字符串而不是对象：省得纠结 ArkTS 对 AppStorage 里嵌套对象数组的序列化。
- */
-class PicksPayload {
-  siteKey: string = '';
-  heroes: HeroItem[] = [];
+/** 冷启动计时：模块求值时刻作为 0 点（≈进程起来） */
+const BOOT0: number = Date.now();
+
+function bootMark(label: string): void {
+  hilog.info(0x0000, 'TVBOX_BOOT', '%{public}s  %{public}dms', label, Date.now() - BOOT0);
 }
 
 @Entry
@@ -164,6 +158,18 @@ struct Home {
   /** 站点外链海报本地化完成的信号：读一下即可让卡片重绘出图（全局，三页共用） */
   @StorageProp('sitePicTick') picTick: number = 0;
 
+  /** 点详情时「按片名在站点里找」的进度：正在找 / 找不到时给换站入口 */
+  @State matchBusy: boolean = false;
+  @State matchNote: string = '';
+  /** 找不到时展开的换站面板 */
+  @State matchPickOpen: boolean = false;
+  @State matchName: string = '';
+  private matchPic: string = '';
+  /** 豆瓣简介：站点详情不给简介时兜底，别让详情页右栏空着 */
+  private matchIntro: string = '';
+  /** 豆瓣条目 id：带进详情页，站点不给 vod_douban_id 时还能去豆瓣补简介 */
+  private matchDbId: string = '';
+
   private loadSeq: number = 0;
   /** 收藏 + 历史的指纹：返回首页时只有它变了才重新拉片单 */
   private rowSig: string = '';
@@ -171,6 +177,41 @@ struct Home {
   aboutToAppear(): void {
     this.startSkeletonAnim();
     this.boot();
+    // 启动参数里的直达请求（见 EntryAbility.onCreate）：等配置加载完再跳
+    const spec: string | undefined = AppStorage.get<string>('tvboxDirect');
+    if (spec !== undefined && spec.length > 0) {
+      AppStorage.setOrCreate<string>('tvboxDirect', '');
+      setTimeout(() => {
+        this.openDirect(spec);
+      }, 800);
+    }
+  }
+
+  /** `站点名#id` → 直接进详情页；站点名对不上就用当前站 */
+  private openDirect(spec: string): void {
+    const i: number = spec.lastIndexOf('#');
+    if (i <= 0 || i >= spec.length - 1) {
+      return;
+    }
+    const nm: string = spec.substring(0, i).trim();
+    const id: string = spec.substring(i + 1).trim();
+    let site: SiteCfg | null = null;
+    for (const s of AppState.usableSites()) {
+      if (s.name === nm || s.name.indexOf(nm) >= 0) {
+        site = s;
+        break;
+      }
+    }
+    if (site === null) {
+      site = AppState.currentSite;
+    }
+    if (site === null) {
+      return;
+    }
+    router.pushUrl({
+      url: 'pages/Detail',
+      params: { key: site.key, vodId: id, name: '', pic: '' }
+    }).catch(() => {});
   }
 
   aboutToDisappear(): void {
@@ -217,30 +258,39 @@ struct Home {
   // ---------------- 数据 ----------------
 
   private async boot(): Promise<void> {
+    bootMark('boot:enter');
     this.loading = true;
     const ctx = getContext(this) as common.Context;
-    // 开源版不预置任何站点（BuiltinConfig 是空容器），首启进设置页自己填配置地址。
-    // 没有站点时走下面的 needConfig 空态提示，不在这里做任何预置。
     this.pin = PinStore.get(ctx);
+    bootMark('pin');
     HttpUtil.init(ctx);
     DoubanAuth.init(ctx);
+    NetDiskLogin.init(ctx);
+    bootMark('http+douban+netdisk');
     RatingStore.init(ctx);
+    bootMark('rating');
     PosterStore.init(ctx);
+    bootMark('poster');
     BackdropStore.init(ctx);
+    bootMark('backdrop');
     try {
       await ConfigStore.init(ctx);
     } catch (e) {
       this.err = (e as Error).message;
     }
+    bootMark('config');
     const site = AppState.currentSite;
     if (site === null) {
+      // 没配片源也照常出首页：推荐来自豆瓣，不依赖站点。
+      // 只是点详情时没有可搜的站点，所以顺手记一笔，让页面顶上给个去设置的引导。
       this.needConfig = true;
-      this.loading = false;
-      return;
+      this.siteName = '';
+      this.siteKey = '';
+    } else {
+      this.siteName = site.name;
+      this.siteKey = site.key;
+      this.needConfig = false;
     }
-    this.siteName = site.name;
-    this.siteKey = site.key;
-    this.needConfig = false;
     await this.loadContent();
   }
 
@@ -343,10 +393,8 @@ struct Home {
   }
 
   private async loadContent(): Promise<void> {
-    const site = AppState.currentSite;
-    if (site === null) {
-      return;
-    }
+    bootMark('loadContent:enter');
+    // 首页不再要求有站点：片单来自豆瓣，收藏/历史是本机的，站点只在点详情时才用到
     const ctx = getContext(this) as common.Context;
     const seq: number = ++this.loadSeq;
     this.err = '';
@@ -373,41 +421,41 @@ struct Home {
         });
       }
 
-      // ---- 3) 随机推荐 ----
-      // 首页只铺本机收藏 / 历史；分类列表仍要拉，随机推荐那 20 部就是从这些分类里抽的。
+      // ---- 3) 豆瓣推荐 ----
+      // 跟站点彻底脱钩：先铺磁盘里那一批（不看保鲜期），再看要不要联网换新。
+      // 首页任何情况下都不等站点接口 —— 站点只在用户点「详情」时被搜一次。
       this.shelves = rows;
       this.loading = false;
       this.warmPics();
-      try {
-        const rawCls: VodClass[] = await SiteApi.getClasses(site);
+      bootMark('shelves+warmPics');
+      const onDisk: FeedItem[] = DoubanFeed.cached(ctx);
+      if (onDisk.length > 0) {
+        this.setFeed(onDisk);
+        bootMark('feed:disk:' + onDisk.length);
+      }
+      // 没缓存（全新安装）或已过保鲜期才联网；有旧图先上屏，联网回来再换
+      if (DoubanFeed.fresh(ctx).length === 0) {
+        const got: FeedItem[] = await DoubanFeed.fetch(ctx, 0);
         if (seq !== this.loadSeq) {
           return;
         }
-        this.allCls = rawCls;
-      } catch (e) {
-        this.allCls = [];
-      }
-      if (seq !== this.loadSeq) {
-        return;
-      }
-      // 推荐批次本进程只抽一次：有缓存就直接用，切页回来不会换片
-      const cached: HeroItem[] | null = this.cachedPicks(site.key);
-      if (cached !== null) {
-        console.info('[home] picks cache HIT n=' + cached.length);
-        this.useCached(cached);
-      } else {
-        console.info('[home] picks cache MISS');
-        await this.repick(false);
+        if (got.length > 0) {
+          this.setFeed(got);
+        } else if (onDisk.length === 0) {
+          this.err = '豆瓣榜单暂时取不到，稍后再试或去设置里载入接口';
+        }
+        bootMark('feed:net:' + got.length);
       }
       if (seq !== this.loadSeq) {
         return;
       }
       if (this.heroes.length === 0 && rows.length === 0) {
-        this.err = '当前接口没有返回任何内容，可以在设置里换个站点';
+        this.err = '当前没有可展示的内容，可以在设置里载入一份配置接口';
       }
       const h: HeroItem | null = this.hero();
       console.info('[home] rows=' + rows.length + ' picks=' + this.heroes.length
         + ' hero=' + (h === null ? '-' : h.name));
+      bootMark('ready: picks=' + this.heroes.length);
     } catch (e) {
       if (seq === this.loadSeq) {
         this.err = (e as Error).message;
@@ -460,102 +508,63 @@ struct Home {
     return this.shuffledHeroes(out);
   }
 
-  /**
-   * 取本进程里已抽好的那一批（同一站点才算命中）。
-   * 顺手按家长锁过滤一次：锁定状态是用户后来才开的，缓存里的片子可能已经被锁。
-   * 过滤后一部不剩就当作没命中，重新抽。
-   */
-  private cachedPicks(siteKey: string): HeroItem[] | null {
-    const raw: string | undefined = AppStorage.get<string>(KEY_PICKS);
-    if (raw === undefined || raw.length === 0) {
-      return null;
-    }
-    let p: PicksPayload;
-    try {
-      p = JSON.parse(raw) as PicksPayload;
-    } catch (e) {
-      return null;
-    }
-    if (p === undefined || p === null || p.siteKey !== siteKey || p.heroes === undefined) {
-      return null;
-    }
-    const out: HeroItem[] = [];
-    for (const h of p.heroes) {
-      if (PinStore.isRestricted(h.typeName)) {
-        continue;
-      }
-      out.push(h);
-    }
-    return out.length > 0 ? out : null;
-  }
 
-  /** 抽完一批就存起来，供下次进首页直接复用 */
-  private savePicks(siteKey: string): void {
-    if (this.heroes.length === 0) {
+  /**
+   * 豆瓣条目 → 主推卡片。
+   * siteKey 统一打 DB_KEY、vodId 留空：这一屏的主推和缩略图都还没有站点 id，
+   * 等用户点「详情」时按片名去当前站点搜一次才落地。
+   */
+  private setFeed(items: FeedItem[]): void {
+    if (items.length === 0) {
       return;
     }
-    const p: PicksPayload = new PicksPayload();
-    p.siteKey = siteKey;
-    p.heroes = this.heroes;
-    AppStorage.setOrCreate<string>(KEY_PICKS, JSON.stringify(p));
-  }
-
-  /** 有缓存就直接上屏（切页回来走的都是这条路，不会再抽） */
-  private useCached(h: HeroItem[]): void {
-    this.heroes = h;
+    const out: HeroItem[] = [];
+    for (const f of items) {
+      const h: HeroItem = {
+        siteKey: DB_KEY,
+        vodId: '',
+        name: f.title,
+        pic: f.pic,
+        remarks: f.remarks,
+        typeName: f.typeName,
+        year: f.year,
+        score: f.score,
+        doubanId: f.doubanId,
+        badge: f.badge,
+        content: f.intro,
+        area: f.area
+      };
+      out.push(h);
+    }
+    this.heroes = out;
     this.heroIdx = 0;
     this.syncHero();
     this.warmPics();
   }
 
   /**
-   * 「换一批」：重新从站点里随机取分类、随机翻页，凑一批全新的 20 部。
-   * 不重用首屏那几十部的原因：只洗牌的话第二次点就会看到大量重复，
-   * 根本不像「换了一批」。
+   * 「换一批」：豆瓣榜单往后挪一屏。
+   * 不再碰站点 —— 站点接口有多慢跟换一批没关系，这里只有一次豆瓣请求。
    */
   private async repick(randomPage: boolean): Promise<void> {
-    const site = AppState.currentSite;
-    if (site === null || this.picking) {
+    if (this.picking) {
       return;
     }
     this.picking = true;
     const seq: number = this.loadSeq;
     try {
-      const cands: VodClass[] = this.pickCandidates();
-      const groups: VodItem[][] = [];
-      // 分类名一起带上：卡片下面那行小字要写「动作片」而不是重复 20 次「随机推荐」
-      const names: string[] = [];
-      for (let i = 0; i < cands.length; i++) {
-        if (seq !== this.loadSeq) {
-          return;
-        }
-        try {
-          const got: VodItem[] = await this.pageOf(site, cands[i].type_id.toString(), randomPage);
-          if (got.length > 0) {
-            groups.push(got);
-            names.push(cands[i].type_name);
-          }
-        } catch (e) {
-          continue;
-        }
+      const ctx = getContext(this) as common.Context;
+      const next: number = DoubanFeed.lastStart(ctx) + 20;
+      let got: FeedItem[] = await DoubanFeed.fetch(ctx, next);
+      if (got.length === 0) {
+        // 挪到榜单尾部了，回头从最新那一屏重来
+        got = await DoubanFeed.fetch(ctx, 0);
       }
-      if (groups.length === 0 || seq !== this.loadSeq) {
+      if (seq !== this.loadSeq || got.length === 0) {
         return;
       }
-      this.heroes = this.picksFromGroups(groups, names, site.key);
-      this.heroIdx = 0;
-      // 先落缓存再同步界面：同步里要读上下文，页面万一已经被销毁也不能影响这批被记住
-      this.savePicks(site.key);
-      this.syncHero();
-      this.warmPics();
-      const warm: VodItem[] = [];
-      for (const g of groups) {
-        for (const it of g) {
-          warm.push(it);
-        }
-      }
-      RatingStore.warm(warm);
-      console.info('[home] picks=' + this.heroes.length + ' groups=' + groups.length);
+      this.setFeed(got);
+      console.info('[home] feed=' + this.heroes.length + ' start=' + next.toString());
     } finally {
       this.picking = false;
     }
@@ -768,7 +777,12 @@ struct Home {
    * 一屏 20 部全补会被锁死，而 hero 同一时刻只有一部在用。
    */
   private warmHeroMeta(h: HeroItem): void {
-    if (h.doubanId.length === 0 || RatingStore.metaCached(h.doubanId) !== null) {
+    if (h.doubanId.length === 0) {
+      return;
+    }
+    const c: DoubanMeta | null = RatingStore.metaCached(h.doubanId);
+    // 已有简介就什么都不用做；只有类型、没简介（升级前的老缓存）仍然补一次
+    if (c !== null && c.intro.length > 0) {
       return;
     }
     const now: number = Date.now();
@@ -886,6 +900,24 @@ struct Home {
   }
 
   /**
+   * 主推位简介：豆瓣电影榜不给简介（只有剧集榜有 comment），所以当前这一部
+   * 由 warmHeroMeta 顺带拉一次详情补上，拿到就落盘，下次冷启动直接有。
+   * 豆瓣真没简介时退回榜单自带的 content（剧集那种）。
+   */
+  private heroBody(h: HeroItem): string {
+    if (this.metaTick < 0) {
+      return h.content;
+    }
+    if (h.doubanId.length > 0) {
+      const m: DoubanMeta | null = RatingStore.metaCached(h.doubanId);
+      if (m !== null && m.intro.length > 0) {
+        return m.intro;
+      }
+    }
+    return h.content;
+  }
+
+  /**
    * 主推位的类型标签：优先读豆瓣类型缓存（悬疑 / 犯罪 / 剧情）。
    * 这里只读缓存、不发请求 —— hero 换片频繁，一换就请求会被 rexxar 限流锁死；
    * 缓存来自详情页那一次请求，看过一次详情后首页也就有了。
@@ -905,6 +937,12 @@ struct Home {
 
   private heroFaved(): boolean {
     return this.heroFavState;
+  }
+
+  /** 豆瓣卡片没有站点 id，收藏键拼不出来，这一格只在站点卡片上出现 */
+  private heroFavVisible(): boolean {
+    const h: HeroItem | null = this.hero();
+    return h !== null && h.siteKey !== DB_KEY;
   }
 
   /** 高亮：遥控器焦点 + 鼠标 hover（灵犀遥控器按鼠标上报） */
@@ -958,11 +996,207 @@ struct Home {
     await this.loadContent();
   }
 
-  private goDetail(siteKey: string, vodId: string, name: string, pic: string): void {
+  private goDetail(siteKey: string, vodId: string, name: string, pic: string,
+    content: string = '', dbId: string = ''): void {
     router.pushUrl({
       url: 'pages/Detail',
-      params: { key: siteKey, vodId: vodId, name: name, pic: pic }
+      params: {
+        key: siteKey, vodId: vodId, name: name, pic: pic,
+        content: content, dbId: dbId
+      }
     }).catch(() => {});
+  }
+
+  /**
+   * 主推位 / 缩略图点进来：豆瓣卡片没有站点 id，先按片名在当前站点搜一次，
+   * 搜到了才带着站点 id 进详情。搜不到就停在首页，给一个换站点的入口。
+   */
+  private openHeroDetail(): void {
+    const h: HeroItem | null = this.hero();
+    if (h === null) {
+      return;
+    }
+    if (h.siteKey !== DB_KEY) {
+      this.goDetail(h.siteKey, h.vodId, h.name, h.pic, h.content, h.doubanId);
+      return;
+    }
+    this.matchName = h.name;
+    this.matchPic = h.pic;
+    this.matchIntro = this.heroBody(h);
+    this.matchDbId = h.doubanId;
+    this.matchPickOpen = false;
+    const site: SiteCfg | null = AppState.currentSite;
+    if (site === null) {
+      this.matchBusy = false;
+      this.matchNote = '还没载入片源，先去设置里配一份接口再点详情';
+      this.needConfig = true;
+      return;
+    }
+    this.resolveOnSite(site);
+  }
+
+  /** 按片名在指定站点搜，命中就跳详情 */
+  private async resolveOnSite(site: SiteCfg): Promise<void> {
+    if (this.matchBusy || this.matchName.length === 0) {
+      return;
+    }
+    this.matchBusy = true;
+    this.matchPickOpen = false;
+    this.matchNote = '正在「' + site.name + '」找《' + this.matchName + '》…';
+    try {
+      const r: VodListResult = await SiteApi.search(site, this.matchName, 1);
+      const hit: VodItem | null = this.bestMatch(r.items, this.matchName);
+      if (hit !== null) {
+        const pic: string = this.picOf(hit).length > 0 ? this.picOf(hit) : this.matchPic;
+        this.matchNote = '';
+        this.goDetail(site.key, hit.vod_id.toString(), hit.vod_name, pic,
+          this.matchIntro, this.matchDbId);
+        return;
+      }
+      this.matchNote = '「' + site.name + '」里没有《' + this.matchName + '》';
+      this.matchPickOpen = true;
+    } catch (e) {
+      this.matchNote = '「' + site.name + '」搜索失败：' + (e as Error).message;
+      this.matchPickOpen = true;
+    } finally {
+      this.matchBusy = false;
+    }
+  }
+
+  /** 换一个站点重搜（不动设置里的当前站点，只影响这一次跳转） */
+  private trySite(s: SiteCfg): void {
+    this.matchNote = '';
+    this.resolveOnSite(s);
+  }
+
+  /**
+   * 搜索结果里挑一条最像正片的。
+   *
+   * 只认三种关系：完全同名、前缀包含、以及「片名够长（≥4 字）时出现在中间」。
+   * 早期版本对短片名也做子串匹配，《DB》就把《Re%dBook》这类撞了出来 ——
+   * 宁可不认，让用户换站点，也别把他送进一部不相干的片子。
+   */
+  private bestMatch(items: VodItem[], name: string): VodItem | null {
+    if (items.length === 0) {
+      return null;
+    }
+    const want: string = this.normTitle(name);
+    if (want.length === 0) {
+      return items[0];
+    }
+    let best: VodItem | null = null;
+    let bestScore: number = 0;
+    for (const it of items) {
+      const raw: string = it.vod_name === undefined ? '' : it.vod_name;
+      const t: string = this.normTitle(raw);
+      let s: number = 0;
+      if (t === want) {
+        s = 100;
+      } else if (t.length >= 2 && (t.startsWith(want) || want.startsWith(t))) {
+        s = 75;
+      } else if (want.length >= 4 && t.indexOf(want) >= 0) {
+        s = 55;
+      }
+      if (s > 0 && /解说|预告|花絮|片花|混剪|盘点/.test(raw)) {
+        s -= 40;
+      }
+      if (s > bestScore) {
+        bestScore = s;
+        best = it;
+      }
+    }
+    return bestScore >= 55 ? best : null;
+  }
+
+  private normTitle(s: string): string {
+    return s.replace(/[\s·:：\-—_()（）\[\]【】]/g, '').toLowerCase();
+  }
+
+  private closeMatch(): void {
+    this.matchNote = '';
+    this.matchPickOpen = false;
+    this.matchName = '';
+  }
+
+  /** 换站面板里列出的站点：当前可用的全部，最多 60 个，够选了 */
+  private matchSites(): SiteCfg[] {
+    const all: SiteCfg[] = AppState.usableSites();
+    return all.length > 60 ? all.slice(0, 60) : all;
+  }
+
+  /**
+   * 点详情时的「找片源」浮层。
+   * 只在豆瓣卡片上用：那一条还没有站点 id，先按片名搜一次站点。
+   */
+  @Builder
+  matchPanel() {
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        if (this.matchBusy) {
+          LoadingProgress()
+            .width(20)
+            .height(20)
+            .color('#FF8A3D')
+        }
+        Text(this.matchBusy ? '正在找片源' : '换个站点找找')
+          .fontSize(21)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+        Blank()
+        Text('关闭')
+          .fontSize(14)
+          .fontColor('#C9C9D4')
+          .height(34)
+          .padding({ left: 16, right: 16 })
+          .borderRadius(17)
+          .backgroundColor('#14FFFFFF')
+          .focusable(true)
+          .onClick(() => { this.closeMatch(); })
+      }
+      .width('100%')
+
+      Text(this.matchNote)
+        .fontSize(15)
+        .fontColor('#C9C9D4')
+        .width('100%')
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+      if (this.matchPickOpen) {
+        Scroll() {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.matchSites(), (s: SiteCfg) => {
+              Text(s.name)
+                .fontSize(13.5)
+                .fontColor('#EDEDF2')
+                .height(38)
+                .padding({ left: 16, right: 16 })
+                .margin({ right: 8, bottom: 8 })
+                .borderRadius(19)
+                .backgroundColor('#14FFFFFF')
+                .border({ width: 1, color: '#22FFFFFF' })
+                .focusable(true)
+                .onClick(() => { this.trySite(s); })
+            }, (s: SiteCfg) => 'ms' + s.key)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        // 一行 chip 是 38 + 8 间距 = 46，236 正好放下 5 行，不留半行毛边
+        .height(236)
+        .scrollBar(BarState.Off)
+        .align(Alignment.TopStart)
+      }
+    }
+    .width(760)
+    .padding(24)
+    .alignItems(HorizontalAlign.Start)
+    .backgroundColor('#14151C')
+    .border({ width: 1, color: '#1AFFFFFF' })
+    .borderRadius(20)
+    .shadow({ radius: 50, color: '#CC000000', offsetX: 0, offsetY: 20 })
+    .position({ x: 260, y: 150 })
+    .zIndex(20)
   }
 
   private goMark(m: VodMark): void {
@@ -971,7 +1205,7 @@ struct Home {
 
   private toggleHeroFav(): void {
     const h: HeroItem | null = this.hero();
-    if (h === null) {
+    if (h === null || h.siteKey === DB_KEY) {
       return;
     }
     const ctx = getContext(this) as common.Context;
@@ -1204,8 +1438,8 @@ struct Home {
       // 这块**固定占 3 行的高度**：有简介 / 没简介、简介长 / 简介短，面板高度都不变，
       // 切片时主推位不会跟着「一会儿高一截、一会儿矮一截」。
       Column() {
-        if (this.hero() !== null && this.hero()!.content.length > 0) {
-          Text(this.hero()!.content)
+        if (this.hero() !== null && this.heroBody(this.hero()!).length > 0) {
+          Text(this.heroBody(this.hero()!))
             .fontSize(13.5)
             .lineHeight(22)
             .fontColor('#B8B8C2')
@@ -1251,34 +1485,33 @@ struct Home {
         .scale({ x: this.hot('hero-play') ? 1.05 : 1, y: this.hot('hero-play') ? 1.05 : 1 })
         .animation({ duration: 130 })
         .onClick(() => {
-          const h: HeroItem | null = this.hero();
-          if (h !== null) {
-            this.goDetail(h.siteKey, h.vodId, h.name, h.pic);
-          }
+          this.openHeroDetail();
         })
 
-        // 收藏
-        Row({ space: 9 }) {
-          SymbolGlyph(this.heroFaved() ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'))
-            .fontSize(17)
-            .fontColor([this.heroFaved() ? '#FFB37A' : '#EDEDF2'])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          Text(this.heroFaved() ? '已收藏' : '收藏')
-            .fontSize(17)
-            .fontColor(this.heroFaved() ? '#FFB37A' : '#EDEDF2')
+        // 收藏（豆瓣卡片没有站点 id，收藏键拼不出来，进详情页再收藏）
+        if (this.heroFavVisible()) {
+          Row({ space: 9 }) {
+            SymbolGlyph(this.heroFaved() ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'))
+              .fontSize(17)
+              .fontColor([this.heroFaved() ? '#FFB37A' : '#EDEDF2'])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            Text(this.heroFaved() ? '已收藏' : '收藏')
+              .fontSize(17)
+              .fontColor(this.heroFaved() ? '#FFB37A' : '#EDEDF2')
+          }
+          .height(52)
+          .padding({ left: 24, right: 28 })
+          .borderRadius(16)
+          .backgroundColor('#16FFFFFF')
+          .border({ width: 1, color: '#2EFFFFFF' })
+          .focusable(true)
+          .onFocus(() => { this.focusId = 'hero-fav'; })
+          .onBlur(() => { this.clearHot('hero-fav'); })
+          .onHover((isHover: boolean) => { this.hoverId = isHover ? 'hero-fav' : ''; })
+          .scale({ x: this.hot('hero-fav') ? 1.05 : 1, y: this.hot('hero-fav') ? 1.05 : 1 })
+          .animation({ duration: 130 })
+          .onClick(() => { this.toggleHeroFav(); })
         }
-        .height(52)
-        .padding({ left: 24, right: 28 })
-        .borderRadius(16)
-        .backgroundColor('#16FFFFFF')
-        .border({ width: 1, color: '#2EFFFFFF' })
-        .focusable(true)
-        .onFocus(() => { this.focusId = 'hero-fav'; })
-        .onBlur(() => { this.clearHot('hero-fav'); })
-        .onHover((isHover: boolean) => { this.hoverId = isHover ? 'hero-fav' : ''; })
-        .scale({ x: this.hot('hero-fav') ? 1.05 : 1, y: this.hot('hero-fav') ? 1.05 : 1 })
-        .animation({ duration: 130 })
-        .onClick(() => { this.toggleHeroFav(); })
       }
     }
     .alignItems(HorizontalAlign.Start)
@@ -1288,11 +1521,11 @@ struct Home {
     .margin({ bottom: 22 })
   }
 
-  /** 随机推荐行标题：左边名字，右边「换一批」 */
+  /** 推荐行标题：左边名字，右边「换一批」 */
   @Builder
   pickTitle() {
     Row() {
-      Text('随机推荐')
+      Text('豆瓣推荐')
         .fontSize(21)
         .fontWeight(FontWeight.Bold)
         .fontColor('#FFFFFF')
@@ -1324,7 +1557,7 @@ struct Home {
         .onBlur(() => { this.clearHot('shuffle'); })
         .onHover((isHover: boolean) => { this.hoverId = isHover ? 'shuffle' : ''; })
         .onClick(() => {
-          // 真的重新随机一批 20 部（重拉分类随机页），不是把旧的往后翻
+          // 榜单往后挪一屏，不碰站点
           this.repick(true);
         })
       }
@@ -1550,7 +1783,7 @@ struct Home {
                 ListItem() {
                   this.pickCard(h, i)
                 }
-              }, (h: HeroItem) => 'pk' + h.siteKey + h.vodId)
+              }, (h: HeroItem) => 'pk' + h.siteKey + h.vodId + h.name + h.doubanId)
             }
             .listDirection(Axis.Horizontal)
             .width('100%')
@@ -1666,43 +1899,10 @@ struct Home {
       .height('100%')
       .zIndex(2)
 
-      // ---- 右上角：当前源名 + 搜索圆钮 ----
-      // 底下现在是整屏剧照，两者都自带暗底，否则在亮画面上会看不见。
-      // 用同一个 Row 承载、右对齐到原搜索按钮的位置（右边缘 x=1224），
-      // 源名在左、搜索在右，不用再单独给标签算锚点。
+      // ---- 右上角：搜索圆钮 ----
+      // 底下是整屏剧照，自带暗底，否则在亮画面上会看不见。换源入口只在设置页，
+      // 首页不再摆站点名 —— 片单来自豆瓣，跟当前站点无关，摆个站名只会让人误以为换它就会换片。
       Row({ space: 10 }) {
-        // 当前点播源名字 —— 是个下拉，点开就能换源。
-        // 以前这里只是纯文字，看着像标签、点了没反应，容易被当成"这里显示的是别的站"，
-        // 索性做成按钮：右侧加小三角、可聚焦，和点播页顶栏的入口保持一套观感。
-        if (this.siteName.length > 0) {
-          Row({ space: 7 }) {
-            Text(this.siteName)
-              .fontSize(13)
-              .fontColor(this.hot('src') ? '#FFD9BC' : '#E8E8EF')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: 190 })
-            SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(11)
-              .fontColor([this.hot('src') || this.showSrc ? '#FFD9BC' : '#9C9CA8'])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              .rotate({ angle: this.showSrc ? 180 : 0 })
-              .animation({ duration: 120 })
-          }
-          .height(40)
-          .padding({ left: 15, right: 13 })
-          .borderRadius(20)
-          .backgroundColor((this.hot('src') || this.showSrc) ? '#A61C1620' : '#80000000')
-          .border({
-            width: (this.hot('src') || this.showSrc) ? 1.5 : 1,
-            color: (this.hot('src') || this.showSrc) ? '#FFD9BC' : '#4DFFFFFF'
-          })
-          .focusable(true)
-          .onFocus(() => { this.focusId = 'src'; })
-          .onBlur(() => { this.clearHot('src'); })
-          .onHover((isHover: boolean) => { this.hoverId = isHover ? 'src' : ''; })
-          .onClick(() => { this.toggleSrc(); })
-        }
         Row() {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
             .fontSize(19)
@@ -1727,97 +1927,14 @@ struct Home {
       .height(44)
       .zIndex(3)
 
-      // ---- 换源下拉：贴着源名胶囊正下方展开 ----
-      if (this.showSrc) {
-        // 点空白处收起（透明遮罩，不压暗：这是下拉，不是模态）
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor('#01000000')
-          .onClick(() => { this.showSrc = false; })
-          .zIndex(3)
-
-        Column() {
-          Row() {
-            Text('切换点播源')
-              .fontSize(12)
-              .fontColor('#7E7E8A')
-            Blank()
-            Text(this.srcSites.length.toString() + ' 个')
-              .fontSize(11.5)
-              .fontColor('#5F5F6B')
-          }
-          .width('100%')
-          .padding({ left: 4, right: 4 })
-          .margin({ bottom: 9 })
-
-          if (this.srcSites.length === 0) {
-            Text('还没有可用站点，去设置里载入')
-              .fontSize(14)
-              .fontColor('#9C9CA8')
-              .width('100%')
-              .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-          } else {
-            List({ space: 6 }) {
-              ForEach(this.srcSites, (s: SiteCfg) => {
-                ListItem() {
-                  Text(s.name)
-                    .fontSize(15)
-                    .fontColor(s.key === this.siteKey ? '#FFB37A' : '#DDDDE6')
-                    .width('100%')
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .padding({ left: 14, right: 12, top: 11, bottom: 11 })
-                    .backgroundColor(s.key === this.siteKey ? '#22FF8A3D'
-                      : (this.hot('src_' + s.key) ? '#1AFFFFFF' : Color.Transparent))
-                    .borderRadius(11)
-                    .border({
-                      width: 1,
-                      color: s.key === this.siteKey ? '#73FF8A3D'
-                        : (this.hot('src_' + s.key) ? '#2EFFFFFF' : Color.Transparent)
-                    })
-                    .focusable(true)
-                    .onFocus(() => { this.focusId = 'src_' + s.key; })
-                    .onBlur(() => { this.clearHot('src_' + s.key); })
-                    .onHover((isHover: boolean) => {
-                      this.hoverId = isHover ? 'src_' + s.key : '';
-                    })
-                    .onClick(() => { this.switchSource(s); })
-                }
-                .width('100%')
-              }, (s: SiteCfg) => s.key)
-            }
-            .width('100%')
-            .constraintSize({ maxHeight: 300 })
-            .scrollBar(BarState.Off)
-          }
-
-          Text(this.srcSites.length > 0 ? '选一个站点，首页片单跟着换' : '设置 → 点播源')
-            .fontSize(10.5)
-            .fontColor('#5F5F6B')
-            .width('100%')
-            .padding({ left: 4 })
-            .margin({ top: 10 })
-        }
-        .width(300)
-        .padding(16)
-        .backgroundColor('#14151C')
-        .border({ width: 1, color: '#1AFFFFFF' })
-        .borderRadius(18)
-        .shadow({ radius: 44, color: '#B3000000', offsetX: 0, offsetY: 18 })
-        // 右边缘与源名胶囊对齐（和上面那行同一个锚点），y 落在胶囊下沿再留 8
-        .position({ x: 1224, y: 74 })
-        .markAnchor({ x: '100%', y: 0 })
-        .zIndex(5)
-      }
 
       // ---- 未配置源时的引导 ----
-      if (this.needConfig) {
+      if (this.needConfig && this.heroes.length === 0) {
         Column({ space: 18 }) {
-          Text('还没有点播源')
+          Text('还没有配置片源')
             .fontSize(26)
             .fontColor('#FFFFFF')
-          Text('去设置里载入配置接口，或从地址簿添加站点')
+          Text('去设置里载入一份配置接口')
             .fontSize(15)
             .fontColor('#9C9CA8')
           Text('打开设置')
@@ -1836,6 +1953,11 @@ struct Home {
         .justifyContent(FlexAlign.Center)
         .backgroundColor('#E608090B')
         .zIndex(4)
+      }
+
+      // ---- 点详情：按片名在站点里找 ----
+      if (this.matchNote.length > 0) {
+        this.matchPanel()
       }
     }
     .width('100%')

@@ -2,10 +2,17 @@ import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { AppState } from '../utils/AppState';
 import { SniffWeb } from '../components/SniffWeb';
-import { SiteApi } from '../utils/SiteApi';
+import { GateWebView } from '../components/GateWebView';
+import { SiteApi, SharePick } from '../utils/SiteApi';
+import { gateWeb, GateLink, GateResult } from '../utils/GateWeb';
+import { GuardApi } from '../utils/GuardApi';
+import { GuardSite } from '../utils/GuardSite';
 import { MarkStore, VodMark } from '../utils/MarkStore';
 import { PlayUrlResolver } from '../utils/PlayUrlResolver';
+import { NetDiskResolver } from '../utils/NetDiskResolver';
 import { PlayLine } from '../model/TvBoxModels';
+import { SiteCfg } from '../model/TvBoxModels';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { VodDetail, VodEpisode, VodItem } from '../model/VodItem';
 import { RatingStore } from '../utils/RatingStore';
 import { PosterStore } from '../utils/PosterStore';
@@ -20,6 +27,10 @@ interface DetailParams {
   /** 列表页顺手把片名/海报带过来：网页规则站的详情页本身没有这两样，等它返回就是空的 */
   name?: string;
   pic?: string;
+  /** 豆瓣简介：站点详情不给简介时用它兜底，别让右栏空成「暂无简介」 */
+  content?: string;
+  /** 首页的豆瓣卡片知道自己对应哪部豆瓣条目，直接带过来，省一次按名搜索 */
+  dbId?: string;
 }
 
 /**
@@ -39,10 +50,17 @@ struct Detail {
   @State mDuration: string[] = [];
   @State mCountry: string[] = [];
   @State content: string = '';
+  @State actor: string = '';
+  @State director: string = '';
   @State lines: PlayLine[] = [];
   @State lineIdx: number = 0;
   @State loading: boolean = true;
   @State err: string = '';
+  /** 站点要人机验证时展开浏览器让用户点一下 */
+  @State gateVisible: boolean = false;
+  /** 验证过程的提示（加载中 / 需要点验证） */
+  @State gateNote: string = '';
+  private gateTried: boolean = false;
   @State fav: boolean = false;
   /** 刮削到的本地海报；空则用站点图 */
   @State poster: string = '';
@@ -103,8 +121,77 @@ struct Detail {
       this.pic = p.pic;
       this.ensurePic();
     }
+    // 豆瓣带过来的简介先顶上，详情接口有更长的就用接口的
+    if (p.content !== undefined && p.content.length > 0) {
+      this.content = p.content;
+    }
+    // 豆瓣条目 id 也带上：站点不给 vod_douban_id 时，简介/类型还能去豆瓣问一次
+    if (p.dbId !== undefined && p.dbId.length > 0) {
+      this.doubanId = p.dbId;
+    }
     this.refreshWatched();
     this.load();
+  }
+
+  aboutToDisappear(): void {
+    gateWeb.cancel();
+  }
+
+  /**
+   * 站点把播放地址藏在网页人机验证后面时的兜底。
+   *
+   * 盘库这类站的详情接口只返回片名和海报，真正的网盘链接要过一道
+   * Cloudflare Turnstile：插件在 QuickJS 里既渲染不了控件也伪造不出 token，
+   * 所以只能开一个真浏览器把这道验证走完（无感模式多半自动过，
+   * 过不去就把窗口露出来让用户点一下），再从页面自己的请求里把分享链捞出来。
+   */
+  private async gateFallback(site: SiteCfg, d: VodDetail): Promise<void> {
+    if (this.gateTried || !GuardSite.isGuard(site)) {
+      this.err = '这个片源没有返回播放地址';
+      this.gateNote = '';
+      return;
+    }
+    // 站点域名只存在于插件字节码里，只能靠它刚发出的请求反推（GuardApi 观测到的）
+    const origin: string = GuardApi.lastOrigin;
+    if (origin.length === 0) {
+      this.err = '这个片源没有返回播放地址';
+      this.gateNote = '';
+      return;
+    }
+    this.gateTried = true;
+    gateWeb.setShowHook((v: boolean) => {
+      this.gateVisible = v;
+    });
+    this.gateNote = '正在校验站点访问权限…';
+    this.err = '';
+    hilog.info(0x0000, 'TVBOX_GATE', '%{public}s', 'gate fallback site=' + site.name +
+      ' origin=' + origin + ' id=' + this.vodId);
+    // 20 秒只够无感验证；真要用户动手时 GateWeb 会自己把等待延长到 45 秒
+    const got: GateResult = await gateWeb.fetch(origin, this.vodId, 20000);
+    this.gateVisible = false;
+    this.gateNote = '';
+    const picks: SharePick[] = [];
+    for (const l of got.links) {
+      const p: SharePick = new SharePick();
+      p.platform = l.platform;
+      p.url = l.url;
+      picks.push(p);
+    }
+    let onlyUnsupported: string = '';
+    if (picks.length > 0) {
+      await SiteApi.applyShareLinks(d, picks);
+      this.lines = SiteApi.parseLines(d);
+      onlyUnsupported = this.dropUnsupportedOnly();
+    }
+    if (this.lines.length === 0) {
+      if (onlyUnsupported.length > 0) {
+        this.err = '这个片源只给了' + onlyUnsupported + '分享，暂不支持播放';
+      } else {
+        this.err = got.why.length > 0 ? ('这个片源需要网页验证：' + got.why) : '这个片源没有返回播放地址';
+      }
+    } else {
+      this.lineIdx = this.pickDefaultLine();
+    }
   }
 
   /** 从播放页返回时要重读：刚看完的那一集变成「上次看到」，历史里的集名也跟着改 */
@@ -257,12 +344,11 @@ struct Detail {
       }
       this.ensurePic();
       const did: string | number | undefined = d.vod_douban_id;
-      if (typeof did === 'number') {
-        this.doubanId = did > 0 ? Math.floor(did).toString() : '';
-      } else if (typeof did === 'string') {
-        this.doubanId = did.trim();
-      } else {
-        this.doubanId = '';
+      const didText: string = typeof did === 'number' ? (did > 0 ? Math.floor(did).toString() : '')
+        : (typeof did === 'string' ? did.trim() : '');
+      // 站点没给就保留首页带过来的那个，别把它清成空
+      if (didText.length > 0) {
+        this.doubanId = didText;
       }
       this.remarks = d.vod_remarks ?? '';
       this.typeName = d.type_name ?? '';
@@ -275,30 +361,80 @@ struct Detail {
         MarkStore.patchPic(ctx, this.siteKey, this.vodId, this.pic);
       }
       this.year = d.vod_year ?? '';
-      this.content = (d.vod_content ?? '').replace(/<[^>]+>/g, '');
+      const siteContent: string = (d.vod_content ?? '').replace(/<[^>]+>/g, '').trim();
+      // 站点不给简介时保留豆瓣那条（首页带过来的），别把已有的简介洗成空
+      if (siteContent.length > 0) {
+        this.content = siteContent;
+      }
+      // 演职员：苹果CMS 是逗号分隔串，偶尔夹 HTML 标签，清掉再显示
+      this.actor = (d.vod_actor ?? '').replace(/<[^>]+>/g, '').trim();
+      this.director = (d.vod_director ?? '').replace(/<[^>]+>/g, '').trim();
       this.lines = SiteApi.parseLines(d);
-      // 豆瓣类型 / 片长：本地缓存有就立刻出来，没有就补一次（详情页只有一部片，等得起）
+      const onlyUnsupported: string = this.dropUnsupportedOnly();
+      // 豆瓣类型 / 片长 / 简介：缓存有就立刻上屏，缓存缺简介时 ensureMeta 会补一次
       if (this.doubanId.length > 0) {
         const cached = RatingStore.metaCached(this.doubanId);
         if (cached !== null) {
           this.mGenre = cached.genres;
           this.mDuration = cached.durations;
           this.mCountry = cached.countries;
-        } else {
-          RatingStore.ensureMeta(this.doubanId).then((m) => {
-            if (m !== null) {
-              this.mGenre = m.genres;
-              this.mDuration = m.durations;
-              this.mCountry = m.countries;
+          if (this.content.length === 0 && cached.intro.length > 0) {
+            this.content = cached.intro;
+          }
+        }
+        RatingStore.ensureMeta(this.doubanId).then((m) => {
+          if (m === null) {
+            return;
+          }
+          this.mGenre = m.genres;
+          this.mDuration = m.durations;
+          this.mCountry = m.countries;
+          // 站点没给简介时用豆瓣的；站点给了就不覆盖（站点往往带本片专有信息）
+          if (this.content.length === 0 && m.intro.length > 0) {
+            this.content = m.intro;
+          }
+        }).catch(() => {});
+      }
+      // 两样都缺（网盘分享站的典型情况：详情只有片名 + 分享链）才反查豆瓣：
+      // 站点没给简介、也没给 douban_id，右栏会一直空成「暂无简介」。
+      if (this.content.length === 0 && this.doubanId.length === 0) {
+        PosterStore.findId(this.name, this.year).then((id: string) => {
+          if (id.length === 0 || this.content.length > 0) {
+            return;
+          }
+          this.doubanId = id;
+          RatingStore.ensureMeta(id).then((m) => {
+            if (m === null) {
+              return;
+            }
+            this.mGenre = m.genres;
+            this.mDuration = m.durations;
+            this.mCountry = m.countries;
+            if (this.content.length === 0 && m.intro.length > 0) {
+              this.content = m.intro;
             }
           }).catch(() => {});
-        }
+        }).catch(() => {});
       }
       // 详情页也能补图：本地已有就立刻显示，没有就排进刮削队列
       this.syncPoster();
       RatingStore.warm([this.asItem()]);
       if (this.lines.length === 0) {
-        this.err = '这个片源没有返回播放地址';
+        if (onlyUnsupported.length > 0) {
+          // 站点确实给了分享，只是都不在我们能播的网盘里：不用开浏览器也不用重试
+          this.err = '这个片源只给了' + onlyUnsupported + '分享，暂不支持播放';
+        } else if (d.playRawEmpty === true) {
+          // 站点确实一个播放地址都没给：多半藏在站点网页的人机验证后面（盘库那种），
+          // 开真浏览器把验证走完，把网盘分享链捞回来。
+          await this.gateFallback(site, d);
+        } else {
+          // 站点给了地址，只是网盘分享全部失效（夸克封禁、文件不存在）。
+          // 这种站的网页上没有验证，开浏览器只会白转几十秒，直接说清楚。
+          const why: string = NetDiskResolver.why();
+          this.err = why.length > 0 ? ('线路全部失效：' + why) : '这个片源的线路全部失效了';
+          hilog.info(0x0000, 'TVBOX_PAN', '%{public}s',
+            '线路全失效，不触发网页验证 why=' + why + ' site=' + site.name);
+        }
       } else {
         // 默认选中第一条「直链」线路：同名的非直链线路是网页播放页，
         // 需要多走一次网页嗅探，能直连就优先直连
@@ -337,18 +473,54 @@ struct Detail {
     this.fav = MarkStore.toggleFav(ctx, this.makeMark(this.remarks));
   }
 
+  /**
+   * 线路全落在暂不支持的网盘上（只有迅雷 / 123 / 天翼 / 移动）时：
+   * 与其摆一排点不动的灰条，不如清空线路，让调用方给出「换个站点」的提示。
+   * 返回清掉的盘名（顿号分隔）；只要还有一条可播线路就返回空串、什么都不动。
+   */
+  private dropUnsupportedOnly(): string {
+    if (this.lines.length === 0) {
+      return '';
+    }
+    let playable: number = 0;
+    const names: string[] = [];
+    for (const l of this.lines) {
+      if (!l.unsupported) {
+        playable++;
+      } else if (names.indexOf(l.name) < 0) {
+        names.push(l.name);
+      }
+    }
+    if (playable > 0) {
+      return '';
+    }
+    this.lines = [];
+    return names.join('、');
+  }
+
   private pickDefaultLine(): number {
+    let firstPlayable: number = -1;
     for (let i = 0; i < this.lines.length; i++) {
-      const eps = this.lines[i].episodes;
+      const l: PlayLine = this.lines[i];
+      if (l.unsupported) {
+        continue;   // 暂不支持的网盘不参与默认选线
+      }
+      if (firstPlayable < 0) {
+        firstPlayable = i;
+      }
+      const eps = l.episodes;
       if (eps.length > 0 && PlayUrlResolver.isDirect(eps[0].url)) {
         return i;
       }
     }
-    return 0;
+    return firstPlayable;
   }
 
   private eps(): VodEpisode[] {
-    if (this.lines.length === 0 || this.lineIdx >= this.lines.length) {
+    if (this.lines.length === 0 || this.lineIdx < 0 || this.lineIdx >= this.lines.length) {
+      return [];
+    }
+    if (this.lines[this.lineIdx].unsupported) {
       return [];
     }
     return this.lines[this.lineIdx].episodes;
@@ -445,6 +617,37 @@ struct Detail {
       parts.push(this.siteLabel());
     }
     return parts.join(' · ');
+  }
+
+  /**
+   * 演职员行：「主演：A / B / C　导演：D」。
+   * 站点给的是逗号分隔串，尾部常有空项；按名去重，避免「主演 / 导演」写同一个人两遍。
+   */
+  private castLine(): string {
+    const clean = (raw: string): string[] => {
+      const out: string[] = [];
+      for (const part of raw.split(/[,，、\/]/)) {
+        const v: string = part.trim();
+        if (v.length > 0 && v.length <= 20 && out.indexOf(v) < 0) {
+          out.push(v);
+        }
+      }
+      return out;
+    };
+    const actors: string[] = clean(this.actor);
+    const directors: string[] = clean(this.director);
+    const parts: string[] = [];
+    if (actors.length > 0) {
+      parts.push('主演 ' + actors.slice(0, 6).join(' / '));
+    }
+    if (directors.length > 0) {
+      // 导演和主演重复的人不再列一遍
+      const only: string[] = directors.filter((d: string) => actors.indexOf(d) < 0);
+      if (only.length > 0) {
+        parts.push('导演 ' + only.slice(0, 3).join(' / '));
+      }
+    }
+    return parts.join('　');
   }
 
   /** 豆瓣评分：站点自带或后台刮削来的缓存；没有就返回空串，那一整段不画 */
@@ -593,8 +796,13 @@ struct Detail {
         })
 
       if (this.loading) {
-        Column() {
+        Column({ space: 14 }) {
           LoadingProgress().width(48).height(48)
+          if (this.gateNote.length > 0) {
+            Text(this.gateNote)
+              .fontSize(14)
+              .fontColor('#8E8E9A')
+          }
         }
         .width('100%')
         .height('100%')
@@ -604,17 +812,33 @@ struct Detail {
           Text(this.err)
             .fontSize(16)
             .fontColor('#FF8B7A')
-          Row() {
-            Text('返回')
-              .fontSize(16)
-              .fontColor('#EDEDF2')
+          Row({ space: 14 }) {
+            Row() {
+              Text('返回')
+                .fontSize(16)
+                .fontColor('#EDEDF2')
+            }
+            .height(52)
+            .padding({ left: 30, right: 30 })
+            .borderRadius(26)
+            .backgroundColor('#16FFFFFF')
+            .focusable(true)
+            .onClick(() => { router.back(); })
+            // 这条分享可能只是这个站点的资源没了，同名的片子别的站多半还有
+            Row() {
+              Text('换个站点找')
+                .fontSize(16)
+                .fontColor('#150A04')
+            }
+            .height(52)
+            .padding({ left: 30, right: 30 })
+            .borderRadius(26)
+            .backgroundColor('#FF8A3D')
+            .focusable(true)
+            .onClick(() => {
+              router.pushUrl({ url: 'pages/Search', params: { kw: this.name } });
+            })
           }
-          .height(52)
-          .padding({ left: 30, right: 30 })
-          .borderRadius(26)
-          .backgroundColor('#16FFFFFF')
-          .focusable(true)
-          .onClick(() => { router.back(); })
         }
         .width('100%')
         .height('100%')
@@ -724,7 +948,18 @@ struct Detail {
                   .layoutWeight(1)
               }
               .width('100%')
-              .margin({ top: 12, bottom: 18 })
+              .margin({ top: 12, bottom: 8 })
+
+              // 演职员：站点没给就不画这一行，不占位置
+              if (this.castLine().length > 0) {
+                Text(this.castLine())
+                  .fontSize(14)
+                  .fontColor('#8A8A96')
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                  .margin({ bottom: 10 })
+              }
 
               // 简介：返回按钮从顶栏挪到左列后多出一行的纵向空间，这里从 3 行放到 5 行
               Text(this.content.length > 0 ? this.content : '暂无简介')
@@ -808,18 +1043,22 @@ struct Detail {
                           .fontColor(['#150A04'])
                           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                       }
-                      Text(l.name)
+                      Text(l.unsupported ? (l.name + ' · 暂不支持') : l.name)
                         .fontSize(14)
                         .fontWeight(i === this.lineIdx ? FontWeight.Medium : FontWeight.Normal)
-                        .fontColor(i === this.lineIdx ? '#150A04' : '#EDEDF2')
+                        .fontColor(i === this.lineIdx ? '#150A04' : (l.unsupported ? '#63636E' : '#EDEDF2'))
                         .maxLines(1)
                     }
                     .height(42)
                     .padding({ left: 16, right: 16 })
                     .borderRadius(12)
-                    .backgroundColor(i === this.lineIdx ? '#FF8A3D' : '#16FFFFFF')
-                    .border({ width: 1, color: i === this.lineIdx ? '#FF8A3D' : '#2EFFFFFF' })
-                    .focusable(true)
+                    .backgroundColor(i === this.lineIdx ? '#FF8A3D' : (l.unsupported ? '#0BFFFFFF' : '#16FFFFFF'))
+                    .border({
+                      width: 1,
+                      color: i === this.lineIdx ? '#FF8A3D' : (l.unsupported ? '#16FFFFFF' : '#2EFFFFFF')
+                    })
+                    // 暂不支持的盘只是告诉用户「站点给了这条」，不做成能点的假按钮
+                    .focusable(!l.unsupported)
                     .scale({
                       x: this.focusId === ('ln-' + i) ? 1.05 : 1,
                       y: this.focusId === ('ln-' + i) ? 1.05 : 1
@@ -827,8 +1066,12 @@ struct Detail {
                     .animation({ duration: 140 })
                     .onFocus(() => { this.focusId = 'ln-' + i; })
                     .onBlur(() => { this.focusId = ''; })
-                    .onClick(() => { this.lineIdx = i; })
-                  }, (l: PlayLine, i: number) => l.name + String(i))
+                    .onClick(() => {
+                      if (!l.unsupported) {
+                        this.lineIdx = i;
+                      }
+                    })
+                  }, (l: PlayLine, i: number) => l.name + String(i) + (l.unsupported ? 'U' : ''))
                 }
                 .margin({ top: 14 })
               }
@@ -897,6 +1140,13 @@ struct Detail {
 
       // 网页模式（XPath）规则取剧集要在真页面里跑，这里挂一个隐藏 WebView
       SniffWeb()
+      // 站点人机验证用的浏览器：平时看不见，需要用户点验证时展开成全屏
+      GateWebView({
+        visible: this.gateVisible,
+        onCancel: () => {
+          this.gateVisible = false;
+        }
+      })
     }
     .width('100%')
     .height('100%')

@@ -327,7 +327,7 @@ export class PosterStore {
     // 零宽字符 / 方向标记：站点的片名里确实混着 \u200b（"京城十二时辰第6季"），
     // 豆瓣搜索结果里又常见 \u200e（"卧龙‎ (2026)"），不剔掉搜索必挂
     s = s.replace(/[\u200B-\u200F\uFEFF]/g, '');
-    // 括号段不能无条件删：网盘/字幕组常把片名写在 [] 里（"[记我的母亲][2012][1080P]"），
+    // 括号段不能无条件删：字幕组常把片名写在 [] 里（"[记我的母亲][2012][1080P]"），
     // 整段删完只剩年份，海报永远刮不到。只删「纯技术/数字/年份」的括号段，
     // 含中文或字母片名的保留下来，交给下面的词表去掉画质/语言词。
     s = s.replace(/[（(【\[][^）)】\]]*[）)】\]]/g, (seg: string): string => {
@@ -417,7 +417,7 @@ export class PosterStore {
    * 缓存 key：剧名哈希 + 季号后缀（q3 = 第 3 季）。
    * 前缀 n3 是「片名缓存版本」，每次"按名匹配"的判定规则有实质改动就 +1：
    *   n3 → n4（2026-11-22）：cleanTitle 不再整段删除方括号，含片名的 "[记我的母亲]"
-   *   会保留；同批改了网盘备选片名搜索。旧 key 对应的图是按错名刮的，整代作废重刮。
+   *   会保留。旧 key 对应的图是按错名刮的，整代作废重刮。
    *   n2 → n3（2026-11-17）：Kazumi 规则站以前没把 vod_year 传进来，按名刮到的封面/剧照
    *   全是"同名但不同片"的错图（番剧《来自远方》被配成 2021 美国歌舞片，连 9.2 分一起错）。
    *   错图已经落盘，没法逐条判断对错，只能整代 key 作废重刮；
@@ -552,7 +552,7 @@ export class PosterStore {
     let added: number = 0;
     for (let i = 0; i < items.length; i++) {
       const it: VodItem = items[i];
-      // 网盘文件夹（AlistApi 用 dir: 前缀 + 📁 名字）不是片子，别塞进搜索队列：
+      // 文件夹条目（dir: 前缀 + 📁 名字）不是片子，别塞进搜索队列：
       // 一屏几十个文件夹会把 NAME_QUEUE_MAX=60 占满，真正的影片永远排不上。
       if (typeof it.vod_id === 'string' && (it.vod_id as string).startsWith('dir:')) {
         continue;
@@ -621,6 +621,46 @@ export class PosterStore {
         added, PosterStore.nameQueue.length);
       PosterStore.kickName();
     }
+  }
+
+  /**
+   * 按片名反查豆瓣 id。
+   * 用途：网盘分享站（像花卷这种）详情只给片名和分享链，既没有 vod_content 也没有
+   * vod_douban_id，右栏就空成「暂无简介」。拿到 id 再交给 RatingStore 补简介。
+   * 只做「几次搜索 + 严格匹配」，不写缓存、不进队列：查不到就返回空串。
+   */
+  static async findId(name: string, year: string): Promise<string> {
+    const raw: string = PosterStore.cleanTitle(name ?? '');
+    if (raw.length === 0) {
+      return '';
+    }
+    const tries: string[] = [raw];
+    const base: string = PosterStore.baseOf(raw);
+    if (base.length > 0 && base !== raw) {
+      tries.push(base);
+    }
+    const noYear: string = raw.replace(/(19|20)\d{2}$/, '').trim();
+    if (noYear.length > 0 && tries.indexOf(noYear) < 0) {
+      tries.push(noYear);
+    }
+    const y: string = (year ?? '').trim();
+    for (let i = 0; i < tries.length; i++) {
+      try {
+        const cands: SuggestTarget[] = await PosterStore.lookup(tries[i]);
+        if (cands.length === 0) {
+          continue;
+        }
+        const hit: SuggestTarget | null = PosterStore.pick(cands, tries[i], y);
+        if (hit !== null && (hit.id ?? '').length > 0) {
+          hilog.info(DOMAIN, TAG, 'id lookup %{public}s -> %{public}s', raw, (hit.id ?? ''));
+          return (hit.id ?? '').trim();
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'id lookup fail %{public}s: %{public}s', raw, (e as Error).message);
+        return '';
+      }
+    }
+    return '';
   }
 
   /**
@@ -775,21 +815,9 @@ export class PosterStore {
       if (noYear.length > 0 && tries.indexOf(noYear) < 0) {
         tries.push(noYear);
       }
-      // 网盘源专用：文件名解析出的英文原名 / 目录名里的中文原名。
-      // 规避名（"可F的爱"）和点分隔发布名（"Possible.Love.2026.2160p..."）
-      // 单独搜都是 0 条，但换成另一条路的名字就能命中，追加到末尾依次试。
-      const alts: string[] | undefined = item.vod_search_names;
-      if (alts !== undefined) {
-        for (let a = 0; a < alts.length; a++) {
-          const alt: string = PosterStore.cleanTitle(alts[a]);
-          if (alt.length > 0 && tries.indexOf(alt) < 0) {
-            tries.push(alt);
-          }
-        }
-      }
       let cands: SuggestTarget[] = [];
-      // 用哪个词搜到的，就得用那个词比对：网盘源备选名（英文原名/中文原名）
-      // 跟 item.vod_name（规避名）字面完全不同，拿 raw 去 pick 会把命中结果全部否掉。
+      // 用哪个词搜到的，就得用那个词比对：清洗后的 query 可能和原始片名不同，
+      // 拿 raw 去 pick 会把命中结果否掉。
       let matchedQuery: string = tries[0];
       for (let i = 0; i < tries.length; i++) {
         if (i > 0) {
@@ -1191,7 +1219,7 @@ export class PosterStore {
     if (joined !== null) {
       return joined;
     }
-    // 跨语言命中：网盘片名是英文原名（"Possible Love" / "A City of Sadness"），
+    // 跨语言命中：片名是英文原名（"Possible Love" / "A City of Sadness"），
     // 豆瓣 suggest 返回的是中文译名（"可能的爱" / "悲情城市"），字面永远对不上，
     // 前面所有档都会否掉——表现就是"发布名洗干净了、豆瓣也命中了、海报还是不出"。
     // 放宽条件：纯拉丁字母的查询词，候选只有一条、或只有一条年份吻合，就采纳。
@@ -1201,7 +1229,7 @@ export class PosterStore {
 
   /**
    * 英文原名 → 中文译名的兜底匹配。
-   * want 必须是纯拉丁字母/数字（网盘发布名洗出来的英文原名），
+   * want 必须是纯拉丁字母/数字（清洗后的英文原名），
    * 中文片名不参与，避免把中文站的普通片靠这条路径错配。
    */
   private static pickTranslated(list: SuggestTarget[], want: string, y: string,

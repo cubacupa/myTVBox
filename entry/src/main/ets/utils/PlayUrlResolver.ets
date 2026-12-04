@@ -1,6 +1,8 @@
 import { HttpUtil } from './HttpUtil';
 import { sniffer } from './WebSniffer';
 import { MacCmsPlayer } from './MacCmsPlayer';
+import { NetDiskResolver, NetDiskPlay } from './NetDiskResolver';
+import { PlayHeaders } from './PlayHeaders';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 function logPlay(msg: string): void {
@@ -26,9 +28,17 @@ const DESKTOP_UA: string =
  * 它们不是地址；未校验就拼进 URL 会得到 "Demohttps://..." 这种垃圾串。
  */
 export class PlayUrlResolver {
+  /**
+   * 上一次解析失败的具体原因（现在只有网盘链会给）。
+   * 播放页拿不到地址时要把它摆出来：网盘失败的原因通常是账号侧的
+   * （额度不足 / 分享失效 / 空间不够），只说「换一条线路试试」会把人引到错方向。
+   */
+  static lastReason: string = '';
+
   static isDirect(u: string): boolean {
     const s = (u ?? '').toLowerCase();
-    return s.includes('.m3u8') || s.includes('.mp4') || s.includes('.flv') || s.includes('.ts');
+    return s.includes('.m3u8') || s.includes('.mp4') || s.includes('.flv') || s.includes('.ts')
+      || s.includes('.mkv') || s.includes('.avi') || s.includes('.mov') || s.includes('.webm');
   }
 
   /** 解析接口必须是 http(s) 地址；Demo / Web / Json聚合 这类占位值一律无效 */
@@ -66,8 +76,9 @@ export class PlayUrlResolver {
   /**
    * 补回被上游写丢的 `?`。
    *
-   * 实测某站点播放页给的 m3u8 地址把参数前的问号写成了 &，
-   * 直接请求 404（播放器报 5411007 IO not found）；
+   * 实测（2026-11-18《遮天》线路1）：lmm22 的 player_aaaa 里给的是
+   *   https://yun.92cj.com/video/dmhls02/zhetian01.m3u8&t=hls&ct=1
+   * 参数前的问号被写成了 &，直接请求 404（播放器报 5411007 IO not found）；
    * 把紧跟媒体扩展名的第一个 & 换回 ? 就是 200 且是正常 HLS 清单。
    * 这是站点后台录入的错，本地只能兜。
    */
@@ -94,10 +105,32 @@ export class PlayUrlResolver {
   }
 
   private static async resolveRaw(videoUrl: string, jx: string): Promise<string> {
+    PlayUrlResolver.lastReason = '';
     const raw: string = (videoUrl ?? '').trim();
     if (raw.length === 0) {
       return '';
     }
+
+    // ⓪ 网盘分享链（mmshare://https://pan.quark.cn/s/xxx）：
+    //    要先转存到自己的网盘再换直链，网页嗅探对这类地址完全无用。
+    if (NetDiskResolver.isShare(raw)) {
+      const got: NetDiskPlay = await NetDiskResolver.play(raw);
+      if (got.url.length > 0) {
+        PlayHeaders.put(got.url, got.headers);
+        if (got.stream) {
+          // 网盘转码流：播放器自己按需取分片，别丢进本地预取（会白下几十 MB）
+          PlayHeaders.markStream(got.url);
+        }
+        if (got.note.length > 0) {
+          PlayHeaders.note(got.url, got.note);
+        }
+        return got.url;
+      }
+      logPlay('网盘解析失败：' + got.err);
+      PlayUrlResolver.lastReason = got.err;
+      return '';
+    }
+
     if (PlayUrlResolver.isDirect(raw)) {
       return raw;
     }
@@ -121,6 +154,13 @@ export class PlayUrlResolver {
     const live: string = await sniffer.sniff(raw, 11000);
     if (live.length > 0) {
       return live;
+    }
+
+    // ②c 页面用自带 wasm 算播放路径的站：普通嗅探钩子抓不到（流地址当时还没被请求）。
+    //    让隐藏 WebView 再跑一遍，注入脚本调页面 wasm 拿免费线路。非这类页会静默返回空。
+    const wasmUrl: string = await sniffer.wasmPlay(raw, 18000);
+    if (wasmUrl.length > 0) {
+      return wasmUrl;
     }
 
     // ③ 常见约定：/play/xxx 对应的流派生地址就是 /play/xxx/index.m3u8

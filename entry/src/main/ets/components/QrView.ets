@@ -4,7 +4,7 @@ import { QrCode, QrResult, ECL_M } from '../utils/QrCode';
  * 二维码显示：自己算矩阵、自己画 Canvas，不依赖任何二维码库。
  *
  * 两个容易踩的点：
- *   1. 必须画成「白底黑块」并且留 4 格静区。深色底上画白块的「反色码」很多
+ *   1. 必须画成「白底黑块」并留 4 格静区。深色底上画白块的「反色码」很多
  *      手机扫不出来，电视是深色主题，容易顺手就画反。
  *   2. 同一行连续的黑块合并成一次 fillRect，4K 屏上能把绘制调用从上千次降到两三百次。
  */
@@ -12,6 +12,8 @@ import { QrCode, QrResult, ECL_M } from '../utils/QrCode';
 export struct QrView {
   @Prop content: string = '';
   @Prop box: number = 320;
+  /** 纠错等级。网盘扫码链接动辄 200 字节，M 级会顶到版本 10 上限，得降到 L */
+  @Prop ecl: number = ECL_M;
   @State failMsg: string = '';
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
@@ -42,7 +44,7 @@ export struct QrView {
       this.failMsg = '内容为空';
       return;
     }
-    const r: QrResult = QrCode.encode(this.content, ECL_M);
+    const r: QrResult = QrCode.encode(this.content, this.ecl);
     if (!r.ok) {
       this.failMsg = r.err;
       return;

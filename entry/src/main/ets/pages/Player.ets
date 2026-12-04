@@ -8,6 +8,7 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { PlayProgress } from '../utils/PlayProgress';
 import { PlayUrlResolver } from '../utils/PlayUrlResolver';
+import { PlayHeaders } from '../utils/PlayHeaders';
 import { PosterStore } from '../utils/PosterStore';
 import { RatingStore } from '../utils/RatingStore';
 import { LiveMarkStore } from '../utils/LiveMarkStore';
@@ -47,6 +48,20 @@ const OK_LONG_MS: number = 600;
 const SCREEN_LONG_MS: number = 500;
 /** 控制栏自动隐藏延时 */
 const UI_HIDE_MS: number = 5000;
+/**
+ * 直播「僵死」判定：播放位置连续这么久不前进，就认为这条流已经废了。
+ *
+ * BBC 这类境外 HLS 直播有个典型表现——起播正常，播一分多钟画面定住，
+ * 但状态还是 playing、也不报 error，看门狗（只盯 prepare）永远等不到。
+ * 这种情况靠加大缓冲救不了（20 秒水箱已经蓄满过），只能发现就重连。
+ * 8 秒约等于两个 4 秒分片，正常抖动扛得过去，真僵死也不会让人干等太久。
+ */
+const LIVE_STALL_MS: number = 8000;
+/** 进入 playing 后这段时间内的缓冲算「起播预缓冲」，之后的一律按真卡顿处理 */
+const LIVE_START_GRACE_MS: number = 8000;
+/** 自动重连的统计窗口：窗口内次数超上限就不再自动重连，避免无限重启 */
+const LIVE_RECOVER_WINDOW_MS: number = 180000;
+const LIVE_RECOVER_MAX: number = 3;
 
 /**
  * 清掉字幕里的排版标记，只留文字。
@@ -143,6 +158,8 @@ struct Player {
   @State connecting: boolean = true;
   /** 直链预取进度（0-100）：-1 表示当前不走预取，界面不显示 */
   @State fetchPct: number = -1;
+  /** 起播后要提示的一句话（如网盘会员限画质），播起来才弹 */
+  private pendingNote: string = '';
   /** 直播线路序号（1 起）与总数，用于「线路 2/5」和换线路按钮 */
   @State lineNo: number = 1;
   @State lineCount: number = 0;
@@ -169,8 +186,7 @@ struct Player {
   /** 菜单里光标悬停的行（用轨道号 + 类型拼的 key），用于高亮 */
   @State menuHover: string = '';
   /** 长按快进退的居中大提示：主行目标时间、副行偏移量；独立于 tipText 与控制层 */
-  @State seekPreviewOn: boolean = false;
-  @State seekPreviewMain: string = '';
+  @State seekPreviewOn: boolean = false;  @State seekPreviewMain: string = '';
   @State seekPreviewSub: string = '';
   // ---- 遥控器是「光标 / 鼠标」语义：用指针事件驱动 ----
   /** 当前光标悬停的按钮 key，用于高亮反馈（air mouse 一定要有视觉反馈） */
@@ -203,6 +219,14 @@ struct Player {
   private localFd: number = -1;
   private inited: boolean = false;
   private prepareCalled: boolean = false;
+  /**
+   * surface 失效（401）的连续重试次数。
+   * 真机上 HDR/杜比视界片子会让系统切显示模式、surface 被重建，
+   * 旧的 surfaceId 直接失效。原来这里是无条件立刻重试，用的是同一个坏 ID，
+   * 于是每 3ms 报一次 401 无限刷屏（日志实测 3000+ 条，把 hilog 缓冲冲爆）。
+   * 现在：强制重新取 ID + 退避 + 次数上限，取不到就明说。
+   */
+  private surfaceFails: number = 0;
   private savedProgress: number = 0;
   /** 最近一次「一集播完」的时间戳：completed 会重复上报，用它去重，免得连跳两集 */
   private completedTs: number = 0;
@@ -249,6 +273,24 @@ struct Player {
   private lastStallTs: number = 0;
   /** 主动 seek 引起的预期缓冲，豁免到这个时刻为止（见 markUserSeek） */
   private seekBufferUntilTs: number = 0;
+  /** 直播僵死监测：上次观察到的播放位置，以及它最后一次前进的时刻 */
+  private liveStallPos: number = -1;
+  private liveStallTs: number = 0;
+  /** 本次播放有没有见过位置前进：一次都没前进过就不判僵死，避免误伤 currentTime 恒为 0 的源 */
+  private liveSawProgress: boolean = false;
+  /**
+   * 进入 playing 的时刻。用来区分「起播预缓冲」和「播着播着卡住」。
+   *
+   * 之前用 curTime<=0 判断，对 BBC 这种流完全失效：AVPlayer 对它从不上报
+   * 位置增长（一直是 0/-1），于是播了一分钟真卡住时，日志里打的还是
+   * 「buffer prime at start (ignored)」，卡死被当成起播忽略掉了。
+   */
+  private playStartedTs: number = 0;
+  /** 直播卡死后的重连定时器：BUFFERING_START 起算，END 就取消 */
+  private stallTimer: number = -1;
+  /** 自动重连计数与上次重连时刻（窗口外自动清零） */
+  private liveRecoveries: number = 0;
+  private lastRecoverTs: number = 0;
   /** 直播多线路：同一频道的全部地址，以及当前用第几条 */
   private liveUrls: string[] = [];
   private linePos: number = 0;
@@ -391,12 +433,19 @@ struct Player {
     this.resolving = false;
     if (!playUrl) {
       this.connecting = false;
-      this.errMsg = '这条线路取不到播放地址，换一条线路试试\n' + this.rawUrl;
+      // 网盘链路失败的原因在账号侧（额度 / 空间 / 分享失效），照实说出来；
+      // 其它情况才提示换线路
+      const why: string = PlayUrlResolver.lastReason;
+      this.errMsg = why.length > 0
+        ? ('这条线路取不到播放地址：' + why + '\n' + this.rawUrl)
+        : ('这条线路取不到播放地址，换一条线路试试\n' + this.rawUrl);
       return;
     }
     this.playUrl = playUrl;
+    this.pendingNote = PlayHeaders.getNote(playUrl);
     let target: string = playUrl;
-    if (!this.isLive && this.ctx !== null && LocalPrefetch.canPrefetch(playUrl)) {
+    if (!this.isLive && this.ctx !== null && !PlayHeaders.isStream(playUrl)
+      && LocalPrefetch.canPrefetch(playUrl)) {
       target = await this.prefetchLocally(playUrl);
     } else {
       LocalPrefetch.cancel();
@@ -448,6 +497,7 @@ struct Player {
     try {
       // 换线路会重建播放器：用代次号让旧实例的异步回调全部失效
       this.gen++;
+      this.surfaceFails = 0;
       // 换集/换线路后旧字幕不能留在屏上，等新实例的 subtitleUpdate 重新推
       this.subText = '';
       const g: number = this.gen;
@@ -486,8 +536,14 @@ struct Player {
           this.clearTune();          // 画面已出：撤掉还没弹的连接遮罩
           this.clearFreeze();        // 新画面接管，撤掉冻结封面
           this.sameLineRetries = 0;  // 这条线路成了，清零同线重试
+          this.surfaceFails = 0;
+          this.playStartedTs = Date.now();
           this.clearWatchdog();
           this.rememberLine();
+          if (this.pendingNote.length > 0) {
+            this.showTip(this.pendingNote);
+            this.pendingNote = '';
+          }
         } else if (state === 'paused' || state === 'completed'
           || state === 'stopped' || state === 'idle') {
           // 由播放器自己转的状态（片尾结束、系统打断）也要同步，否则按钮文字会错
@@ -502,10 +558,26 @@ struct Player {
           return;
         }
         hilog.error(DOMAIN, TAG, 'player error: %{public}s / code %{public}d', err.message, err.code);
-        // 401 = surface 还没就绪，重新走一次「挂 surface + prepare」
-        if (err.code === 401 && this.surfaceId && this.inited && this.prepareCalled) {
+        // 401 = surface 失效（HDR/杜比视界切显示模式会重建 surface）。
+        // 关键：必须先丢掉缓存的旧 surfaceId 再重取，否则拿同一个坏 ID 反复 prepare，
+        // 实测会以每 3ms 一次的频率无限刷 401，把日志缓冲冲爆、播放永远起不来。
+        if (err.code === 401 && this.inited) {
+          this.surfaceFails++;
+          if (this.surfaceFails > 4) {
+            this.onPlayFail(url, '画面表面反复失效（' + err.message + '）', '401');
+            return;
+          }
           this.prepareCalled = false;
-          this.attachSurfaceAndPrepare();
+          this.surfaceId = '';
+          const backoff: number = 350 * this.surfaceFails;
+          setTimeout(() => {
+            if (g !== this.gen) {
+              return;
+            }
+            hilog.info(DOMAIN, TAG, 'retry surface #%{public}d after %{public}dms',
+              this.surfaceFails, backoff);
+            this.attachSurfaceAndPrepare();
+          }, backoff);
           return;
         }
         this.onPlayFail(url, err.message, String(err.code));
@@ -551,10 +623,16 @@ struct Player {
       // 缓冲诊断：区分「网络断档」和「解码慢」，并在频繁缓冲时提示换线路
       this.player.on('bufferingUpdate', (type: media.BufferingInfoType, value: number) => {
         if (type === media.BufferingInfoType.BUFFERING_START) {
-          // 起播预缓冲阶段 currentTime 还是 -1/0，AVPlayer 会在几十毫秒内
-          // 连抛多次 START/END（真机实测同毫秒 6 次）。这不是卡顿，计入 stall
-          // 会立刻误报「频繁缓冲，建议换线路」，还会弹提示挡住刚出来的画面。
-          if (this.curTime <= 0) {
+          // 起播预缓冲阶段 AVPlayer 会在几十毫秒内连抛多次 START/END
+          // （真机实测同毫秒 6 次）。这不是卡顿，计入 stall 会立刻误报
+          // 「频繁缓冲，建议换线路」，还会弹提示挡住刚出来的画面。
+          //
+          // 判定用「进 playing 多久」而不是 currentTime：BBC 这类流的
+          // currentTime 从不上报增长，拿它判断等于把所有真卡顿都当起播忽略。
+          const startedAgo: number = this.playStartedTs > 0
+            ? Date.now() - this.playStartedTs : -1;
+          const stillStarting: boolean = startedAgo < 0 || startedAgo < LIVE_START_GRACE_MS;
+          if (this.curTime <= 0 && stillStarting) {
             hilog.info(DOMAIN, TAG, 'buffer prime at start (ignored)');
             return;
           }
@@ -580,6 +658,10 @@ struct Player {
           this.bufferStalls++;
           hilog.info(DOMAIN, TAG, 'buffer START #%{public}d at %{public}dms',
             this.bufferStalls, this.curTime);
+          // 直播真卡顿：开始计自杀时间，END 没来就重连（见 armStallRecover）
+          if (this.isLive) {
+            this.armStallRecover();
+          }
           if (this.bufferStalls >= 3) {
             this.bufferStalls = 0;
             this.showTip('这条线路频繁缓冲，建议返回换一条线路');
@@ -589,6 +671,8 @@ struct Player {
         } else if (type === media.BufferingInfoType.BUFFERING_END) {
           hilog.info(DOMAIN, TAG, 'buffer END at %{public}dms (peak %{public}dms)',
             this.curTime, this.cachePeak);
+          // 缓过来了就不需要重连，撤掉倒计时
+          this.disarmStallRecover();
         } else if (type === media.BufferingInfoType.CACHED_DURATION) {
           // 记峰值：只按「跨过整秒」打点，既能看出水位到底到过多少，又不会刷屏
           if (value > this.cachePeak) {
@@ -608,6 +692,8 @@ struct Player {
       // 例外：带签名的 CDN 直链（腾讯 dis_k、天翼云 X-Amz-* 等）鉴权已在 URL 里，
       // 再带 Referer 反而命中防盗链返回 404（播放器报 5411007），实测确认。
       const ref: string = PlayUrlResolver.isSelfSigned(url) ? '' : sniffer.refererOf(url);
+      // 网盘直链要带 Cookie/UA/Referer，解析时已经登记好，优先用它
+      const ext: Record<string, string> | null = PlayHeaders.get(url);
       if (isLocal) {
         // 本地预取文件：AVPlayer 的 url 只认网络地址或 fd://，本地文件必须走 fdSrc
         this.closeLocalFd();
@@ -623,9 +709,25 @@ struct Player {
         const src: media.AVFileDescriptor = { fd: f.fd, offset: 0, length: size };
         p.fdSrc = src;
         hilog.info(DOMAIN, TAG, 'play local, %{public}d bytes', size);
+      } else if (ext !== null) {
+        try {
+          const src: media.MediaSource = media.createMediaSourceWithUrl(url, ext);
+          const pr: Object | undefined = p.setMediaSource(src) as Object | undefined;
+          if (pr !== undefined && pr !== null) {
+            (pr as Promise<void>).catch((e: BusinessError) => {
+              hilog.error(DOMAIN, TAG, 'setMediaSource failed: %{public}s / %{public}d',
+                e.message, e.code);
+            });
+          }
+        } catch (e) {
+          hilog.error(DOMAIN, TAG, '带请求头起播失败: %{public}s', (e as Error).message);
+          p.url = url;
+        }
       } else if (ref.length > 0) {
         const hs: Record<string, string> = JSON.parse('{}') as Record<string, string>;
-        hs['Referer'] = ref;
+        if (ref.length > 0) {
+          hs['Referer'] = ref;
+        }
         try {
           const src: media.MediaSource = media.createMediaSourceWithUrl(url, hs);
           // 这版 SDK 的 setMediaSource 实际返回 undefined，不能直接 .catch
@@ -1076,6 +1178,13 @@ struct Player {
     this.resolving = false;
     this.durTime = 0;
     this.curTime = 0;
+    // 僵死监测跟着重来：新连接要先「见过前进」才有资格被判僵死，
+    // 否则一条连不上的线路会被 8 秒一刀切地反复重启
+    this.liveStallPos = -1;
+    this.liveStallTs = 0;
+    this.liveSawProgress = false;
+    this.playStartedTs = 0;
+    this.disarmStallRecover();
     this.videoW = 0;   // 新线路分辨率要重新取，取不到就退回适应屏幕
     this.videoH = 0;
     // 新线路重新观察，别把上一条线路攒下的 stall 次数带过来凑够 3 次误报
@@ -1120,9 +1229,7 @@ struct Player {
       }
       this.completedTs = t;
       hilog.warn(DOMAIN, TAG, 'live stream ended, treat as disconnect');
-      // 开源版没有私有版的 recoverLiveStall，直接交给 onPlayFail：
-      // 它会先同线路重连一次，再按序自动换线，同样有次数上限。
-      this.onPlayFail(this.rawUrl, '直播流中断', 'ENDED');
+      this.recoverLiveStall(t);
       return;
     }
     if (this.completedFired) {
@@ -1222,6 +1329,7 @@ struct Player {
       clearTimeout(this.subTimer);
       this.subTimer = -1;
     }
+    this.disarmStallRecover();
     this.subText = '';
     // 换集/换线路后轨道表必须重读：新实例的 track_index 与上一集毫无关系
     this.subTracks = [];
@@ -1372,18 +1480,28 @@ struct Player {
     }, 3000);
     const p = this.player;
     if (p) {
+      // 直播和点播要用两套水位，这是这块最容易被忽略的一处。
+      //
+      // 点播：片源全在服务器上，往前往后随便要，20 秒水箱能吸收抖动（见上）。
+      // 直播：能缓冲的只有「已经播出来的」那段，live edge 后面根本没有内容。
+      // 硬要 20 秒水位，播放器会一直想去抢未来 20 秒的分片，抢不到就反复
+      // 重新缓冲——表现就是「播一会儿定住」。BBC 这种 4 秒分片、
+      // 最高 720p 的流带宽很宽裕，6/3 秒足够扛抖动，还能贴住直播边缘。
+      const bufferSec: number = this.isLive ? 6 : 20;
+      const startSec: number = this.isLive ? 3 : 8;
       const core: media.PlaybackStrategy = {
-        preferredBufferDuration: 20,
-        preferredBufferDurationForPlaying: 8
+        preferredBufferDuration: bufferSec,
+        preferredBufferDurationForPlaying: startSec
       };
       try {
         await p.setPlaybackStrategy(core);
-        hilog.info(DOMAIN, TAG, 'playbackStrategy ok: buffer=20s start=8s');
+        hilog.info(DOMAIN, TAG, 'playbackStrategy ok: buffer=%{public}ds start=%{public}ds live=%{public}s',
+          bufferSec, startSec, String(this.isLive));
       } catch (e) {
-        // 个别机型不认起播水位字段，退回单字段再试，缓冲 20s 一定要保住
+        // 个别机型不认起播水位字段，退回单字段再试，缓冲水位一定要保住
         try {
-          await p.setPlaybackStrategy({ preferredBufferDuration: 20 });
-          hilog.info(DOMAIN, TAG, 'playbackStrategy fallback ok: buffer=20s');
+          await p.setPlaybackStrategy({ preferredBufferDuration: bufferSec });
+          hilog.info(DOMAIN, TAG, 'playbackStrategy fallback ok: buffer=%{public}ds', bufferSec);
         } catch (e2) {
           hilog.error(DOMAIN, TAG, 'setPlaybackStrategy failed: %{public}s', (e2 as Error).message);
         }
@@ -1479,11 +1597,105 @@ struct Player {
             && this.durTime > 0 && this.curTime >= this.durTime - 800) {
             this.onCompleted();
           }
+          if (this.isLive) {
+            this.checkLiveStall();
+          }
         } catch (e) {
           // 忽略瞬时异常
         }
       }
     }, 500) as number;
+  }
+
+  /**
+   * 直播卡顿倒计时：BUFFERING_START 起算，LIVE_STALL_MS 内没等到 END 就重连。
+   *
+   * 之所以用缓冲事件而不是 currentTime：很多直播流（BBC 就是）从不上报
+   * 位置增长，只有 BUFFERING_START/END 是可信的。短抖动会先来 END，
+   * 倒计时自然撤销；真卡死就一直等不到 END，正好触发重连。
+   */
+  private armStallRecover(): void {
+    if (this.stallTimer !== -1) {
+      return;
+    }
+    const g: number = this.gen;
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = -1;
+      if (g !== this.gen || !this.isLive) {
+        return;   // 期间换过线路/退了页面，这个倒计时作废
+      }
+      this.recoverLiveStall(Date.now());
+    }, LIVE_STALL_MS) as number;
+  }
+
+  private disarmStallRecover(): void {
+    if (this.stallTimer !== -1) {
+      clearTimeout(this.stallTimer);
+      this.stallTimer = -1;
+    }
+  }
+
+  /**
+   * 直播僵死监测：只认「播放位置有没有前进」这一条信号。
+   *
+   * 不用 state / error 判断——真机上流僵死后状态常常还是 playing，
+   * 也不报 error，只有 currentTime 停住不动可信。位置一次都没前进过
+   * （有些源 currentTime 恒为 0）就不判，宁可漏判也不误伤正常播放。
+   */
+  private checkLiveStall(): void {
+    if (!this.isPlaying || this.connecting) {
+      // 起播中 / 已暂停 / 出错：都不属于「播着播着僵死」
+      this.liveStallPos = -1;
+      this.liveStallTs = 0;
+      return;
+    }
+    if (Date.now() < this.seekBufferUntilTs) {
+      return;   // 主动跳转后的预期缓冲，不算僵死
+    }
+    const now: number = Date.now();
+    if (this.liveStallPos < 0) {
+      this.liveStallPos = this.curTime;
+      this.liveStallTs = now;
+      return;
+    }
+    if (Math.abs(this.curTime - this.liveStallPos) >= 300) {
+      this.liveSawProgress = true;
+      this.liveStallPos = this.curTime;
+      this.liveStallTs = now;
+      return;
+    }
+    if (this.liveSawProgress && this.liveStallTs > 0
+      && now - this.liveStallTs >= LIVE_STALL_MS) {
+      this.recoverLiveStall(now);
+    }
+  }
+
+  /**
+   * 直播僵死后的自救：按当前线路重新初始化，从直播边缘重新拉流。
+   *
+   * 重连的是同一条线路（地址本身没坏，多半是这条连接废了），重启通常能续上；
+   * 真连不上会落到 onPlayFail 的自动换线。窗口内次数超上限就收手，
+   * 把「换频道 / 换线路」的决定权交回用户，避免无限重启。
+   */
+  private recoverLiveStall(now: number): void {
+    this.liveStallTs = now;
+    this.liveStallPos = -1;
+    if (now - this.lastRecoverTs > LIVE_RECOVER_WINDOW_MS) {
+      this.liveRecoveries = 0;
+    }
+    this.lastRecoverTs = now;
+    this.liveRecoveries++;
+    if (this.liveRecoveries > LIVE_RECOVER_MAX) {
+      hilog.warn(DOMAIN, TAG, 'live stalled %{public}d times, stop auto-recover',
+        this.liveRecoveries);
+      this.showTip('这条线路反复卡住，返回换个频道或换条线路试试');
+      return;
+    }
+    hilog.warn(DOMAIN, TAG, 'live stalled at %{public}dms, reconnect #%{public}d',
+      this.curTime, this.liveRecoveries);
+    this.showTip('信号卡住了，正在重连…');
+    // manual=true 会清零 autoTried，重连后再失败仍能继续自动换线
+    this.restartAt(this.linePos, true, 'error');
   }
 
   private tryPlay(): void {
@@ -2610,7 +2822,7 @@ struct Player {
             .fontColor('#FFFFFF')
             .fontWeight(FontWeight.Medium)
             .textAlign(TextAlign.Center)
-            .maxLines(3)
+            .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .lineHeight(44)
             .padding({ left: 18, right: 18, top: 6, bottom: 8 })

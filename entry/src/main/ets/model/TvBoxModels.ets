@@ -73,4 +73,6 @@ export class TvBoxConfig {
 export class PlayLine {
   name: string = '';
   episodes: VodEpisode[] = [];
+  /** 暂不支持的网盘（适配器标了 mmshare+unsupported://）：灰显、不可选 */
+  unsupported: boolean = false;
 }

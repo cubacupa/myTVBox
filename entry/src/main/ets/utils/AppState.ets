@@ -1,4 +1,5 @@
 import { TvBoxConfig, SiteCfg, RepoCfg, LiveCfg } from '../model/TvBoxModels';
+import { GuardSite, SiteDrop } from './GuardSite';
 
 /**
  * 全局运行态。
@@ -56,6 +57,26 @@ export class AppState {
     return n;
   }
 
+  /**
+   * 被过滤的 spider 站（type=3）与原因。
+   *
+   * 多仓订阅里这类站占绝大多数，「为什么少了这么多站」不该只能靠翻日志回答。
+   */
+  static droppedGuardList(): SiteDrop[] {
+    const out: SiteDrop[] = [];
+    for (const s of AppState.cfg.sites) {
+      if (s.type !== 3 || AppState.isUsable(s)) {
+        continue;
+      }
+      const d = new SiteDrop();
+      d.name = s.name;
+      d.api = s.api ?? '';
+      d.why = GuardSite.reasonOf(s);
+      out.push(d);
+    }
+    return out;
+  }
+
   /** api 是否是可直接请求的接口（http 接口，或 kazumi 规则站） */
   static isHttpApi(s: SiteCfg): boolean {
     const low = (s.api ?? '').trim().toLowerCase();
@@ -75,11 +96,16 @@ export class AppState {
   }
 
   static isUsable(s: SiteCfg): boolean {
+    // type 3 的 guard 类站点（csp_xxx + 加壳插件）跑在 native QuickJS 上，
+    // 白名单命中才算可用；其余 type 3 仍然没有运行时，照旧过滤。
+    if (s.type === 3) {
+      return GuardSite.isGuard(s);
+    }
     if (!AppState.isHttpApi(s)) {
       return false;
     }
-    // type 0 = XML、1 = JSON 采集接口、9 = Kazumi API 规则站；3/4 需要 spider 运行时
-    // （jar 或 JS 引擎），鸿蒙 NEXT 没有 JVM 和 drpy 运行环境，一律过滤、不展示。
+    // type 0 = XML、1 = JSON 采集接口、9 = Kazumi API 规则站；
+    // 4 需要别的 spider 运行时，一律过滤、不展示。
     return s.type === 0 || s.type === 1 || s.type === 9;
   }
 

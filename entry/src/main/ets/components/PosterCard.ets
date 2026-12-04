@@ -43,6 +43,8 @@ export struct PosterCard {
   @Prop cardW: number = 0;
   /** 海报高度 */
   @Prop cardH: number = 200;
+  /** 实测画质档位（4K / 1080P…）；'?' 表示探过但没拿到，空串表示本页没接探测 */
+  @Prop quality: string = '';
   onSelect: () => void = () => {};
 
   aboutToAppear(): void {
@@ -139,6 +141,31 @@ export struct PosterCard {
     const t: string = this.item.type_name ? this.item.type_name : '';
     const s: string = (n + ' ' + r + ' ' + t).toUpperCase();
     return s.indexOf('4K') >= 0 || s.indexOf('2160') >= 0 || s.indexOf('UHD') >= 0;
+  }
+
+  /**
+   * 角标文案。'?' 是探测过但没拿到档位，此时文字线索只当猜测，加问号区分；
+   * 空串说明这个页面根本没接探测（首页），保持原来的纯文字角标不动。
+   */
+  private badgeText(): string {
+    if (this.quality === '?') {
+      return this.is4k() ? '4K?' : '';
+    }
+    if (this.quality.length > 0) {
+      return this.quality;
+    }
+    return this.is4k() ? '4K' : '';
+  }
+
+  /** 0=实测高画质（橙底深字）1=未证实（暗橙底亮字）2=实测低档（黑底浅字） */
+  private badgeTone(): number {
+    if (this.quality === '?') {
+      return 1;
+    }
+    if (this.quality.length > 0) {
+      return (this.quality === '4K' || this.quality === '2K') ? 0 : 2;
+    }
+    return 0;
   }
 
   /** 豆瓣评分文字（"8.9"）；没分返回空串。读一下 ratingTick 让后台补分后能触发重绘 */
@@ -248,14 +275,15 @@ export struct PosterCard {
           .hitTestBehavior(HitTestMode.None)
         }
 
-        // ---- 第 5 层：右上角 4K 角标 ----
-        if (this.is4k()) {
+        // ---- 第 5 层：右上角画质角标 ----
+        if (this.badgeText().length > 0) {
           Column() {
-            Text('4K')
+            Text(this.badgeText())
               .fontSize(12)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#150A04')
-              .backgroundColor('#FF8A3D')
+              .fontColor(this.badgeTone() === 0 ? '#150A04' : (this.badgeTone() === 1 ? '#FFD9BC' : '#E4E4EC'))
+              .backgroundColor(this.badgeTone() === 0 ? '#FF8A3D'
+                : (this.badgeTone() === 1 ? '#4A2A16' : '#CC000000'))
               .borderRadius(5)
               .padding({ left: 6, right: 6, top: 1, bottom: 2 })
           }

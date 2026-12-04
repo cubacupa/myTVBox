@@ -304,7 +304,7 @@ export function ruleToSite(text: string): RuleSiteResult {
     }
   }
   if (web) {
-    // 搜索和选集是两回事：有的规则搜索用 searchApiConfig 走 API，
+    // 搜索和选集是两回事：有的规则（如 LMM）搜索用 searchApiConfig 走 API，
     // 选集才用 chapterRoads/chapterResult 走网页。这类混合规则没有网页搜索 XPath，
     // 但 search() 会优先走 API 搜索，完全能搜——只要有任一搜索通道就放行。
     const apiSearch: boolean = r.searchApi !== null

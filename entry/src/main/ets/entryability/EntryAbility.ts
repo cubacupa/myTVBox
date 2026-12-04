@@ -8,6 +8,15 @@ const TAG: string = 'MovieBox';
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
+    // 外部直达：aa start --ps tvboxDirect "站点#id"。分享站的搜索索引常年不全，
+    // 有些片子只能靠 id 打开，留这个口子从命令行/脚本一步跳到详情页。
+    const p = want.parameters;
+    if (p !== undefined && p !== null) {
+      const spec: Object = p['tvboxDirect'];
+      if (typeof spec === 'string' && (spec as string).length > 0) {
+        AppStorage.setOrCreate<string>('tvboxDirect', spec as string);
+      }
+    }
     // 本应用全部页面都是深色底，强制深色配色。
     // 否则设备处于浅色模式时，按钮/文字的默认颜色是近黑色，深色底上会看不清。
     try {

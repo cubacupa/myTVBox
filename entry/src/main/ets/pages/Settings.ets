@@ -1,15 +1,17 @@
 import { common } from '@kit.AbilityKit';
-import { promptAction } from '@kit.ArkUI';
+import { promptAction, router } from '@kit.ArkUI';
 import { AppState } from '../utils/AppState';
 import { ConfigStore } from '../utils/ConfigStore';
 import { ApiStore, SavedApi } from '../utils/ApiStore';
 import { BuiltinConfig } from '../utils/BuiltinConfig';
 import { SiteCfg, RepoCfg, RepoScanResult, LiveCfg } from '../model/TvBoxModels';
+import { SiteDrop } from '../utils/GuardSite';
 import { LiveSrcProbe } from '../utils/LiveSrcProbe';
 import { SourceProbe, ProbeTarget } from '../utils/SourceProbe';
 import { MySitesStore } from '../utils/MySitesStore';
 import { PinStore } from '../utils/PinStore';
 import { DoubanAuth } from '../utils/DoubanAuth';
+import { NetDiskLogin } from '../utils/NetDiskLogin';
 import { HttpUtil } from '../utils/HttpUtil';
 import { pushServer } from '../utils/PushServer';
 import { loadRuleSite } from '../utils/KazumiRuleApi';
@@ -26,25 +28,6 @@ const C_INPUT: string = '#16171E';
 const C_ACCENT: string = '#FF8A3D';
 const C_SUB: string = '#8E8E9A';
 const C_DIM: string = '#6E6E7A';
-
-/** 豆瓣接口认这个浏览器 UA，okhttp 之类会回 1287 invalid_request */
-const UA_DOUBAN: string =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
-
-/** 用户公开资料（只用来取昵称做显示） */
-interface DoubanMe {
-  id?: string;
-  name?: string;
-}
-
-/**
- * 判断登录态不能用 rexxar 的 /v2/user/me：那个接口带不带 Cookie 都返回同一个
- * 匿名账号（1048835 / xingdiannao），拿它当依据会把有效的 Cookie 判成失效。
- *
- * 改成看 m.douban.com/mine/：登录后 302 到 /people/<自己的ID>/，未登录 302 到
- * accounts.douban.com 的登录页；http 模块默认跟随重定向，所以只要看最终正文里
- * 有没有 people/<dbcl2 里的那个 ID>，就能分辨是在自己主页还是被踢去登录页。
- */
 
 /**
  * 设置页：点播源与直播源分开载入。
@@ -77,13 +60,16 @@ struct Settings {
   @State saved: SavedApi[] = [];
   @State sites: SiteCfg[] = [];
   @State dropped: number = 0;
+  /** 被过滤的 spider 站与原因（点「已过滤」看） */
+  @State droppedRows: SiteDrop[] = [];
+  @State dropOpen: boolean = false;
   @State lives: LiveCfg[] = [];
   @State repos: RepoCfg[] = [];
   @State rows: RepoScanResult[] = [];
   @State scanning: boolean = false;
+  @State scanTip: string = '';
   @State probeBusy: boolean = false;
   @State probeTick: number = 0;
-  @State scanTip: string = '';
   @State repoName: string = '';
   @State curKey: string = '';
   @State configName: string = '';
@@ -93,8 +79,12 @@ struct Settings {
   /** '' | 'vod' | 'live'：哪一块正在联网，用来禁掉重复点击 */
   @State busy: string = '';
 
-  /** Default 里用户自己收进来的站点 api（规范化后），这些行才显示「删除」 */
-  @State removableApis: string[] = [];
+  /** 还有几个内置站被移除（>0 时资源站卡片显示「恢复内置站」） */
+  @State removedBuiltinCount: number = 0;
+  /** 当前点播源就是 Default：只有这时资源站行才给「删除」（删的是 Default 自己的站） */
+  @State isDefaultCfg: boolean = true;
+  /** 已经被收进 Default 的站点 api（归一化后），用来把「收录」显示成「已收录」 */
+  @State collectedApis: string[] = [];
   // 家长锁：4 位 PIN，设置后点播页隐藏带敏感字样的二级分类
   @State pinHas: boolean = false;
   @State pinText: string = '';
@@ -104,12 +94,12 @@ struct Settings {
   @State pinClearInput: string = '';
   @State pinClearErr: string = '';
 
-  // 豆瓣登录（可选）：Cookie 导入，缓解按名搜索的 IP 风控
-  @State doubanText: string = '';
+  // 豆瓣登录（可选）：Cookie 导入，缓解按名搜索的 IP 风控。
+  // 界面在「账号登录」页（pages/NetDiskLogin），这里只读状态做汇总。
   @State doubanHas: boolean = false;
-  @State doubanInfo: string = '未登录';
-  @State doubanMsg: string = '';
-  @State doubanBusy: boolean = false;
+
+  /** 已登录网盘数量，从账号登录页返回时刷新 */
+  @State ndCount: number = 0;
 
   // 改名浮层
   @State renameOpen: boolean = false;
@@ -131,12 +121,22 @@ struct Settings {
   @State ruleText: string = '';
   @State ruleBusy: boolean = false;
 
+
   aboutToDisappear(): void {
     this.closePush();
   }
 
   aboutToAppear(): void {
+    NetDiskLogin.init(getContext(this) as common.Context);
+    this.ndCount = NetDiskLogin.loggedCount();
+    this.doubanHas = DoubanAuth.has();
     this.boot();
+  }
+
+  /** 从账号登录页返回时刷新已登录数量 */
+  onPageShow(): void {
+    this.ndCount = NetDiskLogin.loggedCount();
+    this.doubanHas = DoubanAuth.has();
   }
 
   private async boot(): Promise<void> {
@@ -163,6 +163,7 @@ struct Settings {
     this.liveAutoName = AppState.liveName;
     this.sites = AppState.usableSites();
     this.dropped = AppState.droppedSites();
+    this.droppedRows = AppState.droppedGuardList();
     this.lives = AppState.lives;
     this.parseCount = AppState.cfg.parses.length;
     this.repoName = AppState.repoName;
@@ -171,10 +172,11 @@ struct Settings {
     this.errMsg = AppState.err;
     const ctx = getContext(this) as common.Context;
     this.saved = ConfigStore.savedApis(ctx);
-    this.removableApis = MySitesStore.userApis(ctx);
+    this.isDefaultCfg = BuiltinConfig.isBuiltin(AppState.configUrl);
+    this.collectedApis = MySitesStore.apis(ctx);
+    this.removedBuiltinCount = MySitesStore.removedBuiltinCount(ctx);
     this.pinHas = PinStore.get(ctx).length === 4;
     this.doubanHas = DoubanAuth.has();
-    this.doubanInfo = DoubanAuth.summary();
   }
 
   private buildRows(): void {
@@ -252,7 +254,7 @@ struct Settings {
     this.pushErr = '';
     this.pushMsg = '';
     this.pushOpen = true;
-    await pushServer.start(target === 'cookie' || target === 'rule' ? target : 'addr');
+    await pushServer.start(target === 'rule' ? target : 'addr');
     if (!pushServer.isRunning()) {
       this.pushErr = pushServer.error();
       return;
@@ -278,17 +280,13 @@ struct Settings {
       if (this.pushTarget === 'live') {
         this.liveAddr = v;
         this.suggestLiveName();
-      } else if (this.pushTarget === 'cookie') {
-        this.doubanText = v;
       } else if (this.pushTarget === 'rule') {
         this.ruleText = v;
       } else {
         this.vodAddr = v;
         this.suggestVodName();
       }
-      this.pushMsg = this.pushTarget === 'cookie'
-        ? '收到 Cookie，回去点「保存并验证」'
-        : (this.pushTarget === 'rule' ? '收到规则，回去点「载入」' : '收到，已填进输入框');
+      this.pushMsg = this.pushTarget === 'rule' ? '收到规则，回去点「载入」' : '收到，已填进输入框';
       this.stopPoll();
       setTimeout(() => {
         this.pushOpen = false;
@@ -547,16 +545,41 @@ struct Settings {
     this.say('已切换到「' + s.name + '」，回点播页刷新即可');
   }
 
-  /** 只有「用户自己收进 Default」的站点能删；预设的暴风资源永远不显示删除 */
-  private canRemoveSite(s: SiteCfg): boolean {
-    return this.removableApis.indexOf(MySitesStore.normApi(s.api ?? '')) >= 0;
-  }
-
   private delMySite(s: SiteCfg): void {
     const ctx = getContext(this) as common.Context;
-    this.say(MySitesStore.remove(ctx, s.api ?? ''));
+    this.say(MySitesStore.removeSite(ctx, s));
     // Default 是静态拼出来的，写盘后要重新解析一次，资源站列表才会少一行；
     // applyText 会按 key 重新绑定当前站，删掉的正好是当前站时自动落到剩下的第一个
+    if (BuiltinConfig.isBuiltin(AppState.configUrl)) {
+      ConfigStore.applyText(BuiltinConfig.text());
+    }
+    this.sync();
+  }
+
+  /**
+   * 当前载入的是别人的接口时，资源站里的站不在 Default 里，删也删不掉。
+   * 这时给的是「收录」：把这条 station 抄进自己的 Default，以后切回 Default 就还在。
+   */
+  private collectSite(s: SiteCfg): void {
+    const ctx = getContext(this) as common.Context;
+    const api: string = (s.api ?? '').trim();
+    if (this.isCollected(api)) {
+      this.say('「' + s.name + '」已经在 Default 里了');
+      return;
+    }
+    const msg: string = MySitesStore.save(ctx, s);
+    this.sync();
+    this.say(this.isDefaultCfg ? msg : msg + '（当前点播源不是 Default，切回 Default 就能看到）');
+  }
+
+  private isCollected(api: string): boolean {
+    const key: string = MySitesStore.normApi(api);
+    return key.length > 0 && this.collectedApis.indexOf(key) >= 0;
+  }
+
+  private restoreBuiltins(): void {
+    const ctx = getContext(this) as common.Context;
+    this.say(MySitesStore.restoreBuiltins(ctx));
     if (BuiltinConfig.isBuiltin(AppState.configUrl)) {
       ConfigStore.applyText(BuiltinConfig.text());
     }
@@ -661,6 +684,19 @@ struct Settings {
     }
   }
 
+  /** 按身份键在当前配置里找站点 */
+  private siteByIdentity(id: string): SiteCfg | null {
+    if (id.length === 0) {
+      return null;
+    }
+    for (const s of AppState.usableSites()) {
+      if (MySitesStore.siteId(s) === id) {
+        return s;
+      }
+    }
+    return null;
+  }
+
   /** 按 api 在当前配置里找站点（含内置站），用于规则去重 */
   private siteByApi(api: string): SiteCfg | null {
     const key: string = MySitesStore.normApi(api);
@@ -673,69 +709,6 @@ struct Settings {
       }
     }
     return null;
-  }
-
-  // ---------- 豆瓣登录 ----------
-
-  /**
-   * 验证办法：dbcl2="<数字ID>:<hash>" 里带着豆瓣用户 ID，用这份 Cookie 打开
-   * m.douban.com/mine/ —— 登录态会被重定向到 /people/<这个ID>/，未登录会被送去
-   * 登录页。看最终正文里有没有 people/<ID> 即可（详见文件头说明）。
-   */
-  private async saveCookie(): Promise<void> {
-    if (this.doubanBusy) {
-      return;
-    }
-    const raw: string = this.doubanText.trim();
-    if (raw.length === 0) {
-      this.doubanMsg = '先填入 Cookie';
-      return;
-    }
-    const ctx = getContext(this) as common.Context;
-    if (!DoubanAuth.setRaw(ctx, raw)) {
-      this.doubanMsg = '这段文本里没有 dbcl2，不是登录后的 Cookie（匿名访问复制到的不算）';
-      return;
-    }
-    this.doubanBusy = true;
-    this.doubanMsg = '正在向豆瓣验证…';
-    try {
-      const uid: string = DoubanAuth.id();
-      const mine: string = await HttpUtil.getTextWith(
-        'https://m.douban.com/mine/',
-        'https://m.douban.com/mine/', UA_DOUBAN);
-      if (mine.indexOf('people/' + uid) < 0) {
-        // 被送去登录页 = 这份 Cookie 没被豆瓣认，或者已经失效
-        this.doubanMsg = 'Cookie 无效或已过期（豆瓣把这次请求当成了未登录），请重新复制一次';
-        return;
-      }
-      // 昵称只是展示用，取不到不影响登录态
-      let nm: string = '';
-      try {
-        const p: string = await HttpUtil.getTextWith(
-          'https://m.douban.com/rexxar/api/v2/user/' + uid,
-          'https://m.douban.com/people/' + uid + '/', UA_DOUBAN);
-        const pd: DoubanMe = JSON.parse(p.trim()) as DoubanMe;
-        nm = (pd.name ?? '').trim();
-      } catch (e2) {
-        nm = '';
-      }
-      DoubanAuth.confirmName(ctx, nm);
-      this.doubanMsg = '登录成功：' + (nm.length > 0 ? nm : ('ID ' + uid));
-      this.doubanText = '';   // 别把一长串 Cookie 留在界面上
-    } catch (e) {
-      this.doubanMsg = '验证请求失败：' + (e as Error).message + '（Cookie 已保存，可稍后再试）';
-    } finally {
-      this.doubanBusy = false;
-      this.sync();
-    }
-  }
-
-  private clearCookie(): void {
-    const ctx = getContext(this) as common.Context;
-    DoubanAuth.clear(ctx);
-    this.doubanText = '';
-    this.doubanMsg = '已退出豆瓣登录，之后按匿名身份请求';
-    this.sync();
   }
 
   /** 操作反馈一律走 toast：短暂停留，不在页面上占一行常驻文字 */
@@ -815,6 +788,23 @@ struct Settings {
         .padding({ left: 13, right: 13 })
         .borderRadius(16)
         .backgroundColor('#12FFFFFF')
+
+        if (this.droppedRows.length > 0) {
+          Row({ space: 7 }) {
+            Text('已过滤')
+              .fontSize(12)
+              .fontColor(C_DIM)
+            Text(this.droppedRows.length.toString())
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(C_SUB)
+          }
+          .height(32)
+          .padding({ left: 13, right: 13 })
+          .borderRadius(16)
+          .backgroundColor('#12FFFFFF')
+          .onClick(() => { this.dropOpen = true; })
+        }
 
         Row({ space: 7 }) {
           Text('直播')
@@ -1020,6 +1010,7 @@ struct Settings {
               .backgroundColor(C_CARD)
               .borderRadius(20)
               .border({ width: 1, color: C_LINE })
+
               // ---------- 家长锁 4 位 PIN ----------
               Column() {
                 this.section('家长锁 · 4 位 PIN')
@@ -1065,7 +1056,7 @@ struct Settings {
               // ---------- 已保存的接口 + 多仓仓库 ----------
               Column() {
                 if (this.saved.length > 0) {
-                  this.section('已保存的接口')
+                  this.section('已保存接口')
                   ForEach(this.saved, (a: SavedApi, idx: number) => {
                     // 名称 + 地址 + 按钮回到同一行：接口名一般不长，信息区让出宽度给按钮
                     Row() {
@@ -1077,19 +1068,7 @@ struct Settings {
                             .fontColor(a.url === this.vodAddr ? '#FF8A3D' : '#E4E4EC')
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ maxWidth: 260 })
-                          if (a.url === this.vodAddr) {
-                            Text('点播中')
-                              .fontSize(11).fontColor('#FF8A3D').backgroundColor('#2A1B0C')
-                              .borderRadius(12).padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                              .margin({ left: 8 })
-                          }
-                          if (this.liveOwn && a.url === this.liveAddr) {
-                            Text('直播中')
-                              .fontSize(11).fontColor('#7FD88A').backgroundColor('#12210F')
-                              .borderRadius(12).padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                              .margin({ left: 6 })
-                          }
+                            .constraintSize({ maxWidth: 300 })
                         }
                         Text(BuiltinConfig.isBuiltin(a.url) ? BuiltinConfig.DESC : a.url)
                           .fontSize(11).fontColor('#5C5C68').width('100%')
@@ -1105,18 +1084,33 @@ struct Settings {
                       .layoutWeight(1)
                       .alignItems(HorizontalAlign.Start)
 
-                      Text('载入点播')
-                        .fontSize(13).fontColor('#FFB077')
-                        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-                        .backgroundColor('#2A1B0C').borderRadius(9).margin({ left: 10 })
-                        .focusable(true)
-                        .onClick(() => { this.useSavedAsVod(a); })
-                      Text('设为直播')
-                        .fontSize(13).fontColor('#7FD88A')
-                        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-                        .backgroundColor('#12210F').borderRadius(9).margin({ left: 8 })
-                        .focusable(true)
-                        .onClick(() => { this.useSavedAsLive(a); })
+                      // 已经在用的那个直接变成状态文字，不给点（再点一次也是重新载入）
+                      if (a.url === this.vodAddr) {
+                        Text('点播中')
+                          .fontSize(13).fontColor('#9A6636')
+                          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                          .backgroundColor('#201812').borderRadius(9).margin({ left: 10 })
+                      } else {
+                        Text('载入点播')
+                          .fontSize(13).fontColor('#FFB077')
+                          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                          .backgroundColor('#2A1B0C').borderRadius(9).margin({ left: 10 })
+                          .focusable(true)
+                          .onClick(() => { this.useSavedAsVod(a); })
+                      }
+                      if (this.liveOwn && a.url === this.liveAddr) {
+                        Text('直播中')
+                          .fontSize(13).fontColor('#5E9A6A')
+                          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                          .backgroundColor('#141E16').borderRadius(9).margin({ left: 8 })
+                      } else {
+                        Text('设为直播')
+                          .fontSize(13).fontColor('#7FD88A')
+                          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                          .backgroundColor('#12210F').borderRadius(9).margin({ left: 8 })
+                          .focusable(true)
+                          .onClick(() => { this.useSavedAsLive(a); })
+                      }
                       // 内置配置改不了名、也删不掉（它不在磁盘地址簿里，删了会立刻回来）
                       if (!BuiltinConfig.isBuiltin(a.url)) {
                         Text('改名')
@@ -1275,45 +1269,33 @@ struct Settings {
               .backgroundColor(C_CARD)
               .borderRadius(20)
               .border({ width: 1, color: C_LINE })
-              // ---------- 豆瓣账号（可选） ----------
+              // ---------- 账号（网盘 + 豆瓣，都在账号页里扫码） ----------
               Column() {
-                this.section('豆瓣账号（可选）· 提高抓取配额')
-
-                TextInput({ text: this.doubanText, placeholder: 'Cookie（含 dbcl2=…）' })
-                  .width('100%').height(46).fontSize(14)
-                  .fontColor('#FFFFFF').placeholderColor('#5C5C68')
-                  .placeholderFont({ size: 14, weight: FontWeight.Normal })
-                  .backgroundColor('#14151C').borderRadius(12)
-                  .onChange((v: string) => { this.doubanText = v; })
-
-                Row() {
-                  Button('手机推送')
-                    .height(42).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
-                    .borderRadius(12)
-                    .onClick(() => { this.openPush('cookie'); })
-                  Button(this.doubanBusy ? '验证中…' : '保存并验证')
-                    .height(42).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
-                    .borderRadius(12).margin({ left: 10 })
-                    .onClick(() => { this.saveCookie(); })
-                  if (this.doubanHas) {
-                    Button('退出登录')
-                      .height(42).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
-                      .borderRadius(12).margin({ left: 10 })
-                      .onClick(() => { this.clearCookie(); })
+                this.section('账号 · 网盘与豆瓣')
+                Row({ space: 12 }) {
+                  Column({ space: 3 }) {
+                    Text(this.ndCount > 0 ? ('已登录 ' + this.ndCount + ' 个网盘') : '还没有登录任何网盘')
+                      .fontSize(14)
+                      .fontColor(this.ndCount > 0 ? '#7FD88A' : C_DIM)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(this.doubanHas ? '豆瓣已登录' : '豆瓣未登录（可选）')
+                      .fontSize(12)
+                      .fontColor(this.doubanHas ? '#7FD88A' : C_DIM)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
                   }
-                  Text('● ' + (this.doubanHas ? this.doubanInfo : '未登录'))
-                    .fontSize(14).fontColor(this.doubanHas ? '#7FD88A' : '#7E7E8A')
-                    .margin({ left: 16 })
-                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                  Button('账号登录')
+                    .height(42).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
+                    .borderRadius(12)
+                    .onClick(() => {
+                      router.pushUrl({ url: 'pages/NetDiskLogin' }).catch(() => {});
+                    })
                 }
                 .width('100%')
-                .justifyContent(FlexAlign.End)
-                .margin({ top: 10 })
-
-                if (this.doubanMsg) {
-                  Text(this.doubanMsg).fontSize(13).fontColor('#7FD88A').width('100%').margin({ top: 6 })
-                }
+                .alignItems(VerticalAlign.Center)
               }
               .width('100%')
               .padding({ left: 20, right: 20, top: 6, bottom: 18 })
@@ -1352,6 +1334,14 @@ struct Settings {
                 .margin({ top: 12, bottom: 14 })
                 .alignItems(VerticalAlign.Center)
 
+                if (this.removedBuiltinCount > 0) {
+                  Button('恢复内置站（已移除 ' + this.removedBuiltinCount + ' 个）')
+                    .height(34).fontSize(12).fontColor('#FFB37A')
+                    .backgroundColor('#2A2118').borderRadius(9)
+                    .width('100%').margin({ bottom: 8 })
+                    .onClick(() => { this.restoreBuiltins(); })
+                }
+
                 if (this.sites.length > 0) {
                   ForEach(this.sites, (s: SiteCfg) => {
                     Row() {
@@ -1374,8 +1364,9 @@ struct Settings {
                       .focusable(true)
                       .onClick(() => { this.useSite(s); })
 
-                      // 只有用户自己收进 Default 的站点能删；预设的暴风资源没有这个按钮
-                      if (this.canRemoveSite(s)) {
+                      // Default 自己的站才谈得上「删除」（删的是内置/自己收录的）；
+                      // 载入别人的接口时这些站跟着接口走，删了下次载入还会回来，改成「收录」收进 Default
+                      if (this.isDefaultCfg) {
                         Text('删除')
                           .fontSize(12).fontColor('#FF9A9A')
                           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
@@ -1383,6 +1374,20 @@ struct Settings {
                           .margin({ left: 8 })
                           .focusable(true)
                           .onClick(() => { this.delMySite(s); })
+                      } else if (this.isCollected(s.api ?? '')) {
+                        Text('已收录')
+                          .fontSize(12).fontColor('#6E6E7A')
+                          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                          .backgroundColor('#1C1D25').borderRadius(9)
+                          .margin({ left: 8 })
+                      } else {
+                        Text('收录')
+                          .fontSize(12).fontColor('#FFB077')
+                          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                          .backgroundColor('#2A1B0C').borderRadius(9)
+                          .margin({ left: 8 })
+                          .focusable(true)
+                          .onClick(() => { this.collectSite(s); })
                       }
                     }
                     .width('100%')
@@ -1515,8 +1520,7 @@ struct Settings {
         Column() {
           Column() {
             Text(this.pushTarget === 'live' ? '手机推送 · 直播源'
-              : (this.pushTarget === 'cookie' ? '手机推送 · 豆瓣 Cookie'
-                : (this.pushTarget === 'rule' ? '手机推送 · Kazumi 规则' : '手机推送 · 点播源')))
+              : (this.pushTarget === 'rule' ? '手机推送 · Kazumi 规则' : '手机推送 · 点播源'))
               .fontSize(19).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
 
             if (this.pushErr.length > 0) {
@@ -1529,11 +1533,9 @@ struct Settings {
               }
               .margin({ top: 18 })
             } else {
-              Text(this.pushTarget === 'cookie'
-                ? '手机连同一个 Wi-Fi → 扫码 → 填 Cookie → 点推送'
-                : (this.pushTarget === 'rule'
-                  ? '手机连同一个 Wi-Fi → 扫码 → 填规则名或链接 → 点推送'
-                  : '手机连同一个 Wi-Fi → 扫码 → 填地址 → 点推送'))
+              Text(this.pushTarget === 'rule'
+                ? '手机连同一个 Wi-Fi → 扫码 → 填规则名或链接 → 点推送'
+                : '手机连同一个 Wi-Fi → 扫码 → 填地址 → 点推送')
                 .fontSize(13).fontColor('#8E8E9A').margin({ top: 8 })
               QrView({ content: this.pushUrl, box: 240 })
                 .margin({ top: 12 })
@@ -1567,6 +1569,63 @@ struct Settings {
         .justifyContent(FlexAlign.Center)
       }
 
+      // ---------- 被过滤的站点：原因摊开 ----------
+      if (this.dropOpen) {
+        Column() {
+          Column() {
+            Row() {
+              Text('被过滤的站点').fontSize(19).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
+              Blank()
+              Text(this.droppedRows.length.toString() + ' 个')
+                .fontSize(13).fontColor(C_SUB)
+            }
+            .width('100%')
+
+            Text('这些站需要自带的 spider 运行时，或订阅里缺参数，装上也播不了')
+              .fontSize(12.5).fontColor('#7E7E8A').margin({ top: 8 })
+
+            Scroll() {
+              Column() {
+                ForEach(this.droppedRows, (d: SiteDrop, i: number) => {
+                  Column() {
+                    Text(d.name).fontSize(14).fontColor('#FFFFFF')
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                    Text(d.why.length > 0 ? d.why : (d.api.length > 0 ? d.api : '未知原因'))
+                      .fontSize(11.5).fontColor('#7E7E8A').margin({ top: 3 })
+                      .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .width('100%')
+                  .padding({ top: 9, bottom: 9 })
+                  .border({ width: { bottom: 1 }, color: C_LINE })
+                }, (d: SiteDrop, i: number) => d.name + '|' + i.toString())
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .height(300)
+            .margin({ top: 12 })
+            .align(Alignment.TopStart)
+            .scrollBar(BarState.Auto)
+
+            Button('关闭')
+              .fontSize(14).height(38).backgroundColor('#232530').fontColor('#FFFFFF')
+              .margin({ top: 14 })
+              .onClick(() => { this.dropOpen = false; })
+          }
+          .width(480)
+          .backgroundColor('#12131A')
+          .borderRadius(20)
+          .padding(20)
+          .alignItems(HorizontalAlign.Center)
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#B3000000')
+        .justifyContent(FlexAlign.Center)
+      }
     }
     .width('100%')
     .height('100%')

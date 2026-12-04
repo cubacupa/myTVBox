@@ -43,13 +43,22 @@ struct Live {
   /** 实际渲染用的分组：只含直播源自己的分组，收藏由左上角按钮独立展示 */
   @State uiGroups: LiveGroup[] = [];
   @State groupIdx: number = 0;
+  /** 分类按钮上的文字。必须单独存 @State：按钮文字若是方法算出来的，
+   *  下拉里只改 groupIdx 时 ArkUI 收集不到依赖，按钮不会重绘，会出现
+   *  「频道其实切过去了、按钮还停在旧分组名」。 */
+  @State groupLabel: string = '';
   /** 当前视图：收藏 / 全部频道 */
   @State viewMode: number = VIEW_FAV;
   /** 焦点频道在 curChannels() 里的下标；大卡预览只认它 */
   @State @Watch('onFocusIdxChanged') focusIdx: number = 0;
   /** 预览真正播起来的线路，进入播放页时继承它，避免换个线路重新加载 */
   @State previewPlayingUrl: string = '';
-  /** 探活换线后用它强制重建大卡预览 */
+  /**
+   * 从播放页返回时用它强制重建大卡预览。
+   * 播放页里会把「这次真能播的线路」写进线路记忆，但预览组件在直播页后台时
+   * 还停在旧线路（往往是失效的第一条）的「信号中断」画面；没有这个版本号，
+   * 返回后预览不会重新打开，看起来就像记忆没生效。
+   */
   @State previewEpoch: number = 0;
   /** 焦点代次：探活是异步的，焦点移走后要丢弃旧焦点的探活回调 */
   private probeGen: number = 0;
@@ -79,10 +88,13 @@ struct Live {
     this.boot();
   }
 
+  /** 从播放页返回：让大卡预览按最新线路记忆重新打开 */
   onPageShow(): void {
     this.previewEpoch++;
     this.previewPlayingUrl = '';
     this.probeGen++;
+    this.refreshMarks();
+    // 首屏 focusIdx 本来就是 0，Watch 不会触发，这里主动探一次当前频道
     this.probeFocusLines();
   }
 
@@ -203,7 +215,7 @@ struct Live {
     }
   }
 
-  private async loadLive(idx: number): Promise<void> {
+  private async loadLive(idx: number, silent: boolean = false): Promise<void> {
     if (idx < 0 || idx >= this.okLives.length) {
       return;
     }
@@ -211,16 +223,27 @@ struct Live {
     // 点了某个直播源就回到该源的分组，别还停在收藏视图里
     this.viewMode = VIEW_ALL;
     this.confirmClearFav = false;
-    this.loading = true;
     this.err = '';
-    this.groups = [];
-    this.uiGroups = [];
-    this.groupIdx = 0;
+    if (!silent) {
+      // 首屏 / 重试才走整屏 loading。切源（silent）不进这个分支，
+      // 否则整屏变转圈页，看起来像跳到了另一页。
+      this.groups = [];
+      this.uiGroups = [];
+      this.groupIdx = 0;
+      this.groupLabel = '';
+      this.loading = true;
+    }
     const gs: LiveGroup[] | null = await LiveSrcProbe.load(this.okLives[idx]);
     if (gs === null) {
       // 探活过的源一般走不到这里；真走到说明地址临时抽了，直接把原因摊开
       const why: string = LiveSrcProbe.badReason(this.okLives[idx].url);
       this.err = '这个直播源没有解析到频道' + (why.length > 0 ? '：' + why : '');
+      if (silent) {
+        this.groups = [];
+        this.uiGroups = [];
+        this.groupIdx = 0;
+        this.groupLabel = '';
+      }
     } else {
       this.groups = gs;
       this.rebuildGroups();
@@ -259,6 +282,7 @@ struct Live {
       }
     }
     this.groupIdx = next;
+    this.groupLabel = this.curGroupName();
   }
 
   /**
@@ -285,13 +309,24 @@ struct Live {
     }, 400);
   }
 
-  /** 收藏频道：只读本机收藏文件，不看 lives、不看探活结果 */
+  /**
+   * 收藏频道：名单只读本机收藏文件，但频道对象尽量复用直播源里的完整条目。
+   * 旧实现把收藏硬造成「一条线路、id=频道名」，于是收藏里的 GB News
+   * 既没有那 7 条线路，也跟播放页记的 tvg-id key 对不上——播放页第 2 条能播，
+   * 回到收藏预览却还在试失效的第 1 条，显示「信号中断」。
+   */
   private favChannels(): LiveChannel[] {
     const out: LiveChannel[] = [];
     if (this.ctx === null) {
       return out;
     }
     for (const f of LiveMarkStore.favs(this.ctx)) {
+      const full: LiveChannel | null = this.fullChannelOf(f.url);
+      if (full !== null) {
+        out.push(full);
+        continue;
+      }
+      // 直播源还没载入 / 该频道已从源里消失：退回旧的单条收藏展示
       const ch: LiveChannel = {
         id: f.name, name: f.name, url: f.url, logo: '',
         lines: [{ name: '', url: f.url }]
@@ -299,6 +334,23 @@ struct Live {
       out.push(ch);
     }
     return out;
+  }
+
+  /** 在已载入的直播源里按收藏地址找回完整频道（含全部线路和 tvg-id） */
+  private fullChannelOf(url: string): LiveChannel | null {
+    for (const g of this.groups) {
+      for (const ch of g.channels) {
+        if (ch.url === url) {
+          return ch;
+        }
+        for (const l of ch.lines) {
+          if (l.url === url) {
+            return ch;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   private curChannels(): LiveChannel[] {
@@ -326,18 +378,20 @@ struct Live {
   /** 焦点一变就清掉上一频道的预览线路，防止进播放页时继承错频道 */
   private onFocusIdxChanged(): void {
     this.previewPlayingUrl = '';
-    this.probeGen++;
+    this.probeGen++;   // 作废上一次焦点的探活回调
     this.probeFocusLines();
   }
 
   /**
-   * 后台体检当前焦点频道的线路。只探没有「上次能播」记忆的频道。
-   * 体检结果写进缓存后，换成通过的线路时 bump previewEpoch 重建预览。
+   * 后台体检当前焦点频道的线路。只探没有「上次能播」记忆的频道：
+   * 有记忆的照旧走记忆线路（那条已经被验证过能播，不该被 HTTP 体检翻案）。
+   * 体检结果写进 LiveLineProbe 缓存后，如果是别的线路通过，bump previewEpoch
+   * 让大卡重建，previewUrlOf 下次就能读到通过的那条。
    */
   private probeFocusLines(): void {
     const ch: LiveChannel | null = this.focusChannel();
     if (ch === null || ch.lines.length < 2) {
-      return;
+      return;   // 单条线路没得挑，探活只会白等
     }
     const urls: string[] = this.lineUrls(ch);
     if (this.ctx !== null) {
@@ -349,9 +403,12 @@ struct Live {
     const before: string = this.previewUrlOf(ch);
     const gen: number = this.probeGen;
     LiveLineProbe.probe(urls).then(() => {
+      // 焦点已经移到别的频道就丢弃这次结果，别拿旧频道的线路重建新预览
       if (gen !== this.probeGen) {
         return;
       }
+      // 预览已经播起来了就不打扰：探活只是给「卡在信号中断」的频道救场，
+      // 不该把正在正常播放的画面换掉重开一次。
       if (this.previewPlayingUrl.length > 0 && urls.indexOf(this.previewPlayingUrl) >= 0) {
         return;
       }
@@ -383,18 +440,19 @@ struct Live {
       return '';
     }
     const key: string = ch.id.length > 0 ? ch.id : ch.name;
-    // 上次真能播的线路最高优先，HTTP 体检无权翻案
+    // 1) 上次真能播的线路最高优先：它已经被播放器验证过，HTTP 体检无权翻案
     if (this.ctx !== null) {
       const good: string = LiveMarkStore.lastGood(this.ctx, key);
       if (urls.indexOf(good) >= 0) {
         return good;
       }
     }
-    // 体检通过的线路：跳过失效的第一条
+    // 2) 体检通过的线路：跳过失效的第一条，挑一条真正返回 m3u8 的
     const probed: string = LiveLineProbe.firstAlive(urls);
     if (probed.length > 0) {
       return probed;
     }
+    // 3) 还没探过 / 全探失败：照旧用第一条，不让预览空着
     return urls[0];
   }
 
@@ -441,7 +499,10 @@ struct Live {
     };
     const on: boolean = LiveMarkStore.toggleFav(this.ctx, f, this.lineUrls(ch));
     this.refreshMarks();
-    this.rebuildGroups();
+    // 只更新 favUrls 快照即可：星标图标靠它重绘。
+    // 不能调 rebuildGroups()——它会把 uiGroups 换成新数组、重置 groupIdx/groupLabel，
+    // 还会 focusFirstChannel() 抢焦点到第一个频道，表现就是"点一下收藏整个列表刷新跳回开头"。
+    // 收藏是独立视图，本就不参与分组构建，这里无需重建。
     this.tip = (on ? '已收藏「' : '已取消收藏「') + ch.name + '」';
   }
 
@@ -534,7 +595,7 @@ struct Live {
     const n: number = this.favUrls.length;
     LiveMarkStore.clearFavs(this.ctx);
     this.refreshMarks();
-    this.rebuildGroups();
+    // 同 toggleFav：收藏变化只更新 favUrls 快照，不重建分组、不抢焦点
     this.confirmClearFav = false;
     this.tip = '已清除 ' + n.toString() + ' 个收藏';
   }
@@ -658,6 +719,7 @@ struct Live {
         .onBlur(() => { this.focusId = ''; })
         .onClick(() => {
           this.groupIdx = idx;
+          this.groupLabel = g.name;
           this.focusIdx = 0;
           this.showGroups = false;
           this.tip = '';
@@ -868,13 +930,17 @@ struct Live {
       .height(42)
 
       Column({ space: 3 }) {
-        Text(ch.name)
-          .fontSize(14.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#EDEDF2')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+        Row({ space: 5 }) {
+          Text(ch.name)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#EDEDF2')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
         if (this.epgNowText(ch, this.epgTick).length > 0) {
           Text(this.epgNowText(ch, this.epgTick))
             .fontSize(11)
@@ -1083,7 +1149,11 @@ struct Live {
                 Row({ space: 6 }) {
                   ForEach(this.okLives, (l: LiveCfg, idx: number) => {
                     this.srcChip(l.name, idx === this.liveIdx, 'src-' + idx, () => {
-                      this.loadLive(idx);
+                      // 点当前源不做任何事（只有一个 chip 时点了就该没反应）
+                      if (idx === this.liveIdx) {
+                        return;
+                      }
+                      this.loadLive(idx, true);
                       this.showGroups = false;
                     })
                   }, (l: LiveCfg, idx: number) => l.name + String(idx))
@@ -1091,9 +1161,25 @@ struct Live {
               }
               // 分类下拉：仅「全部频道」且有多个分组时出现，按钮显示当前分组名
               if (this.viewMode === VIEW_ALL && this.uiGroups.length > 1) {
-                this.topChip(this.curGroupName() + ' ▾', this.showGroups, 'groupdrop', () => {
-                  this.showGroups = !this.showGroups;
-                })
+                // 分类按钮必须内联：topChip 是 @Builder 按值传参，label 变化不会重绘。
+                // Text 直接读 @State groupLabel 才会随切换分组刷新。
+                Row() {
+                  Text(this.groupLabel + ' ▾')
+                    .fontSize(13.5)
+                    .fontWeight(this.showGroups ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.showGroups ? '#150A04' : '#B9B9C6')
+                    .maxLines(1)
+                }
+                .height(42)
+                .padding({ left: 18, right: 18 })
+                .borderRadius(21)
+                .backgroundColor(this.showGroups ? '#FF8A3D' : '#10FFFFFF')
+                .border({ width: 1, color: this.focusId === 'groupdrop' ? '#FFD9BC'
+                  : (this.showGroups ? '#FF8A3D' : '#1AFFFFFF') })
+                .focusable(true)
+                .onFocus(() => { this.focusId = 'groupdrop'; })
+                .onBlur(() => { this.focusId = ''; })
+                .onClick(() => { this.showGroups = !this.showGroups; })
               }
               // 「清空收藏」只属于收藏视图；二次确认提示贴在按钮左边
               if (this.viewMode === VIEW_FAV && this.favUrls.length > 0) {

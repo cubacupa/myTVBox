@@ -70,6 +70,88 @@ export const SNIFF_SCRIPT: string =
   'try{setInterval(scan,1200);}catch(e){}' +
   '})()';
 
+/**
+ * 用页面自带的 wasm 播放模块生成播放地址（wasm-bindgen 通用模式）。
+ *
+ * 有些站的 m3u8 不是写死在页面里，也不是点击后才发请求，而是前端加载一个
+ * wasm 模块、调它的 build_play_url 导出函数算出一个 /video/play?p=... 路径，
+ * 再请求这个路径拿 JSON（quality_urls 里才是真正的 m3u8）。这类页面在纯
+ * 嗅探（XHR/fetch 钩子）下什么也抓不到，因为流地址当时还没被请求。
+ *
+ * 这段脚本不认识任何具体站点：wasm 路径从 <link data-bg> 自动发现，
+ * 参数从页面 DOM（#nb-st / userlink / dataid）按通用约定读，全失败就静默返回。
+ * 结果写进 window.__kzExt，复用现有 poll 回收逻辑。
+ */
+const WASM_PLAY_SCRIPT: string =
+  '(function(){' +
+  'if(window.__kzWasmTried)return;window.__kzWasmTried=1;' +
+  'function q(s){return document.querySelector(s);}' +
+  'function content(id){var e=q("#"+id);return e?(e.getAttribute("content")||""):"";}' +
+  'function abs(u){try{if(u.charAt(0)==="/")return location.origin+u;return u;}catch(e){return u;}}' +
+  '(async function(){try{' +
+  // wasm 路径：<link data-bg="...wasm">，找不到就用 href 里带 .wasm 的 link
+  'var link=document.querySelector("link[data-bg]");' +
+  'if(!link){var ls=document.querySelectorAll("link[href]");' +
+  'for(var li=0;li<ls.length;li++){if(/\\.wasm($|[?#])/.test(ls[li].getAttribute("href")||"")){link=ls[li];break;}}}' +
+  'if(!link)return;var wasmUrl=abs(link.getAttribute("data-bg")||link.getAttribute("href")||"");' +
+  'if(!/\\.wasm($|[?#])/.test(wasmUrl))return;' +
+  // 播放参数：服务器时间 / userlink / 当前集 dataid / slug
+  'var st=content("nb-st")||content("nb-stamp");' +
+  'var html=document.documentElement?document.documentElement.innerHTML:"";' +
+  'var um=html.match(/userlink:[\'"]([^\'"]{1,256})[\'"]/);var userLink=um?um[1]:"";' +
+  'var am=q("a[dataid]");var dataId=am?(am.getAttribute("dataid")||""):"";' +
+  'var slug=(location.pathname.match(/\\/play\\/([\\w-]+)/)||[])[1]||"";' +
+  'if(!st||!userLink||!dataId||!slug)return;' +
+  // 取 wasm 二进制。import 名是 wasm-bindgen 生成的，按名给实现，多给无妨。
+  'var buf=await fetch(wasmUrl).then(function(r){if(!r.ok)throw new Error("wasm "+r.status);return r.arrayBuffer();});' +
+  'var heap=new Array(1024).fill(undefined);heap.push(undefined,null,true,false);' +
+  'function add(v){heap.push(v);return heap.length-1;}' +
+  'var wasm;' +
+  'function read(p,l){return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer,p,l));}' +
+  'function put(v){var b=new TextEncoder().encode(v);var p=wasm.__wbindgen_export(b.length,1);' +
+  'new Uint8Array(wasm.memory.buffer,p,b.length).set(b);return [p,b.length];}' +
+  'var doc={getElementById:function(id){' +
+  'if(id==="nb-st"||id==="nb-stamp")return {content:st};' +
+  'if(id==="nb-plt"||id==="nb-plt-2")return {content:String(Date.now())};' +
+  'return null;}};' +
+  'var win={document:doc};' +
+  'var imports={' +
+  '__wbg___wbindgen_is_undefined_52709e72fb9f179c:function(i){return heap[i]===undefined;},' +
+  '__wbg___wbindgen_throw_6ddd609b62940d55:function(){throw new Error("wasm play");},' +
+  '__wbg_content_4373268a6f34e443:function(o,i){var pr=put(heap[i].content);var v=new DataView(wasm.memory.buffer);' +
+  'v.setInt32(o,pr[0],true);v.setInt32(o+4,pr[1],true);},' +
+  '__wbg_document_c0320cd4183c6d9b:function(){return add(doc);},' +
+  '__wbg_getElementById_d1f25d287b19a833:function(_i,p,l){var r=doc.getElementById(read(p,l));return r?add(r):0;},' +
+  '__wbg_instanceof_HtmlMetaElement_07f78901e9785572:function(i){return !!heap[i]&&"content" in heap[i];},' +
+  '__wbg_instanceof_Window_23e677d2c6843922:function(i){return heap[i]===win;},' +
+  '__wbg_now_16f0c993d5dd6c27:function(){return Date.now();},' +
+  '__wbg_static_accessor_GLOBAL_8adb955bd33fac2f:function(){return add(win);},' +
+  '__wbg_static_accessor_GLOBAL_THIS_ad356e0db91c7913:function(){return add(win);},' +
+  '__wbg_static_accessor_SELF_f207c857566db248:function(){return add(win);},' +
+  '__wbg_static_accessor_WINDOW_bb9f1ba69d61b386:function(){return add(win);},' +
+  '__wbindgen_object_clone_ref:function(i){return add(heap[i]);},' +
+  '__wbindgen_object_drop_ref:function(i){if(i>=1028)heap[i]=undefined;}' +
+  '};' +
+  'var inst=await WebAssembly.instantiate(buf,{"./nbmovie_wasm_bg.js":imports});' +
+  'wasm=(inst.instance||inst).exports;' +
+  // build_play_url(retptr, dataId, slug, quality, userLink)
+  'var ret=wasm.__wbindgen_add_to_stack_pointer(-16);' +
+  'var out="";' +
+  'try{wasm.build_play_url(ret,...put(dataId),...put(slug),...put("1080"),...put(userLink));' +
+  'var dv=new DataView(wasm.memory.buffer);var p2=dv.getInt32(ret,true),l2=dv.getInt32(ret+4,true);' +
+  'out=read(p2,l2);wasm.__wbindgen_export3(p2,l2,1);}finally{wasm.__wbindgen_add_to_stack_pointer(16);}' +
+  'if(!/^\\/video\\/play\\?/.test(out))return;' +
+  // 请求播放接口，挑一条未锁、非 VIP、免费线路
+  'var resp=await fetch(abs(out),{headers:{"Referer":location.href}});' +
+  'var j=await resp.json();var qs=(j.data&&j.data.quality_urls)||[];' +
+  'for(var k=0;k<qs.length;k++){var it=qs[k];' +
+  'if(!it.locked&&!it.isvip&&/^https?:\\/\\//.test(it.url||"")){' +
+  'window.__kzExt=window.__kzExt||[];' +
+  'if(window.__kzExt.indexOf(it.url)<0)window.__kzExt.push(it.url);' +
+  'window.__kzRef=window.__kzRef||{};window.__kzRef[it.url]=location.href;return;}}' +
+  '}catch(e){try{console.log("__kz-wasm-err",e&&e.message);}catch(_){}}}' +
+  '})();})()';
+
 function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
     setTimeout(() => {
@@ -240,6 +322,58 @@ class WebSnifferImpl {
           await c.loadUrl('about:blank');
         } catch (e) {
           // 页面已销毁时 loadUrl 会抛，忽略
+        }
+      }
+    }
+  }
+
+  /**
+   * wasm 播放页：页面用 wasm 算出播放路径，普通嗅探钩子抓不到（流地址当时还没被请求）。
+   * 加载页面后注入 WASM_PLAY_SCRIPT，让页面里的 wasm 跑一遍、把免费线路写进 __kzExt，
+   * 再用现成的 poll 回收。不是这类页（没有 wasm link / 参数）会静默返回空。
+   */
+  async wasmPlay(url: string, timeoutMs: number): Promise<string> {
+    if (url.length === 0 || this.busy) {
+      return '';
+    }
+    this.busy = true;
+    let c: webview.WebviewController | null = null;
+    try {
+      c = await this.waitReady(5000);
+      if (c === null) {
+        return '';
+      }
+      await c.loadUrl(url);
+      // 页面 DOM + wasm 需要时间就绪，注入后轮询等结果写进 __kzExt
+      await this.installHooks(c);
+      const deadline: number = Date.now() + timeoutMs;
+      let tries: number = 0;
+      while (Date.now() < deadline) {
+        await sleep(700);
+        try {
+          await c.runJavaScript(WASM_PLAY_SCRIPT);
+        } catch (e) {
+          // 页面还没起来时 runJavaScript 会抛，下一轮再试
+        }
+        const got: string = await this.poll(c);
+        if (got.length > 0) {
+          return got;
+        }
+        tries++;
+        if (tries > 40) {
+          break;
+        }
+      }
+      return '';
+    } catch (e) {
+      return '';
+    } finally {
+      this.busy = false;
+      if (c !== null) {
+        try {
+          await c.loadUrl('about:blank');
+        } catch (e) {
+          // 页面已销毁
         }
       }
     }

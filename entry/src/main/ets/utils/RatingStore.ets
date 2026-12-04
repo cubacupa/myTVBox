@@ -66,13 +66,17 @@ interface DoubanSubject {
   durations?: string[];
   /** 制片地区，如 ["美国"] */
   countries?: string[];
+  /** 剧情简介，HTML 片段（带 <p>），要清一遍标签 */
+  intro?: string;
 }
 
-/** 详情页要展示的豆瓣元信息（类型 / 片长 / 地区），单独缓存 */
+/** 详情页要展示的豆瓣元信息（类型 / 片长 / 地区 / 简介），单独缓存 */
 export class DoubanMeta {
   genres: string[] = [];
   durations: string[] = [];
   countries: string[] = [];
+  /** 剧情简介纯文本；豆瓣有些冷门片没有 */
+  intro: string = '';
 }
 
 /** movie.douban.com/j/subject_abstract 的返回（rate 是字符串，可能为空串） */
@@ -112,6 +116,8 @@ export class RatingStore {
    * （实测大量 1309 subject_ip_rate_limit），直连 tv 接口能省掉一次 301 和一半失败率。
    */
   private static tvIds: Set<string> = new Set<string>();
+  /** 这一进程里为补简介拉过详情的 id：老缓存只有类型、没简介，补一次就够 */
+  private static introTried: Set<string> = new Set<string>();
   /** 播放期间暂停，避免豆瓣评分请求跟视频分片抢带宽 */
   private static paused: boolean = false;
 
@@ -244,8 +250,9 @@ export class RatingStore {
 
   /**
    * 缓存格式：一行一条，字段用 \t 分，数组用 | 分
-   *   id \t 悬疑|犯罪 \t 120分钟 \t 美国
+   *   id \t 悬疑|犯罪 \t 120分钟 \t 美国 \t 简介
    * 不用 JSON 是为了绕开 ArkTS 的对象索引限制，读写都更省事。
+   * 第 5 列（简介）是后加的：老缓存只有 4 列，读到就当没有，运行时会补一次。
    */
   private static loadMeta(ctx: common.Context): void {
     RatingStore.metas.clear();
@@ -267,6 +274,7 @@ export class RatingStore {
       m.genres = RatingStore.splitPipes(cols.length > 1 ? cols[1] : '');
       m.durations = RatingStore.splitPipes(cols.length > 2 ? cols[2] : '');
       m.countries = RatingStore.splitPipes(cols.length > 3 ? cols[3] : '');
+      m.intro = cols.length > 4 ? cols[4].trim() : '';
       RatingStore.metas.set(cols[0], m);
     }
     hilog.info(DOMAIN, TAG, 'meta cache: %{public}d entries', RatingStore.metas.size);
@@ -299,12 +307,15 @@ export class RatingStore {
       return null;
     }
     const c: DoubanMeta | undefined = RatingStore.metas.get(id);
-    if (c !== undefined) {
+    // 升级前落的缓存只有类型、没有简介：命中但缺简介时补一次，进程内每部最多一次
+    if (c !== undefined && (c.intro.length > 0 || RatingStore.introTried.has(id))) {
       return c;
     }
+    RatingStore.introTried.add(id);
     try {
       const d: DoubanSubject = await RatingStore.detail(id);
-      const m: DoubanMeta = new DoubanMeta();
+      // 命中旧缓存时在它身上补，别把已有的类型标签冲掉
+      const m: DoubanMeta = c === undefined ? new DoubanMeta() : c;
       if (d.genres !== undefined) {
         m.genres = d.genres;
       }
@@ -314,17 +325,28 @@ export class RatingStore {
       if (d.countries !== undefined) {
         m.countries = d.countries;
       }
-      if (m.genres.length === 0 && m.durations.length === 0 && m.countries.length === 0) {
+      if (d.intro !== undefined) {
+        m.intro = RatingStore.cleanText(d.intro);
+      }
+      if (m.genres.length === 0 && m.durations.length === 0 && m.countries.length === 0
+        && m.intro.length === 0) {
         return null;
       }
       RatingStore.metas.set(id, m);
       RatingStore.saveMeta();
-      hilog.info(DOMAIN, TAG, 'meta ok %{public}s: %{public}s', id, m.genres.join('/'));
+      hilog.info(DOMAIN, TAG, 'meta ok %{public}s: %{public}s intro=%{public}d',
+        id, m.genres.join('/'), m.intro.length);
       return m;
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'meta fail %{public}s: %{public}s', id, (e as Error).message);
       return null;
     }
+  }
+
+  /** 豆瓣简介是 HTML 片段（<p> 分段），清成一行纯文本再落盘 */
+  private static cleanText(s: string): string {
+    return s.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ').trim();
   }
 
   private static saveMeta(): void {
@@ -335,7 +357,7 @@ export class RatingStore {
     const lines: string[] = [];
     RatingStore.metas.forEach((m: DoubanMeta, k: string) => {
       lines.push(k + '\t' + m.genres.join('|') + '\t'
-        + m.durations.join('|') + '\t' + m.countries.join('|'));
+        + m.durations.join('|') + '\t' + m.countries.join('|') + '\t' + m.intro);
     });
     FileStore.writeText(ctx, META_FILE, lines.join('\n'));
   }
