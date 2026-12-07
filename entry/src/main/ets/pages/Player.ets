@@ -186,6 +186,9 @@ struct Player {
   @State subOn: boolean = true;
   /** 引擎推过字幕、或轨道表里报过字幕轨；用来决定控制条画不画「字幕」按钮 */
   @State subSeen: boolean = false;
+  /** 音轨本机解不了的提示（DDP / AC3 / DTS / TrueHD）；空 = 不提示 */
+  @State audioWarn: string = '';
+  private audioWarnTimer: number = -1;
   /** 当前选中的音轨号；-1 = 未知（引擎自己选的，没问出来） */
   @State curAud: number = -1;
   /** 字幕/音轨选择菜单是否展开 */
@@ -810,6 +813,10 @@ struct Player {
     }
     const subs: TrackItem[] = [];
     const auds: TrackItem[] = [];
+    // 系统 AVCodec 缺 DDP/AC3/DTS/TrueHD 解码器：整片只有这类音轨时播出来就是没声，
+    // 提前在画面上说一句，别让人干等半小时才发现
+    let audDead: string = '';
+    let audOk: boolean = false;
     for (let i = 0; i < desc.length; i++) {
       const d: media.MediaDescription = desc[i];
       const rawType: Object = d['track_type'];
@@ -847,6 +854,14 @@ struct Player {
         subs.push(it);
       } else {
         auds.push(it);
+        const dead: string = this.audioDead(tCodec);
+        if (dead.length > 0) {
+          if (audDead.length === 0) {
+            audDead = dead;
+          }
+        } else {
+          audOk = true;
+        }
       }
     }
     // 引擎自己选中了哪几条：问不出来（老机型 / 单轨）就按第一条兜底
@@ -886,6 +901,52 @@ struct Player {
     }
     hilog.info(DOMAIN, TAG, 'tracks: %{public}d sub / %{public}d aud, cur=%{public}d/%{public}d',
       subs.length, auds.length, this.curSub, this.curAud);
+    if (auds.length > 0 && !audOk && audDead.length > 0) {
+      hilog.info(DOMAIN, TAG, 'audio dead: %{public}s', audDead);
+      this.showAudioWarn(audDead);
+    } else {
+      this.clearAudioWarn();
+    }
+  }
+
+  /**
+   * 系统没有这些音频解码器（AVCodec 白名单只有 AAC/MP3/FLAC/Vorbis/AMR/G711/APE/OPUS）。
+   * 返回编码短名用于提示，返回空串 = 能放。
+   */
+  private audioDead(codec: string): string {
+    const s: string = codec.trim().toUpperCase();
+    if (s.indexOf('EAC3') >= 0 || s.indexOf('E-AC3') >= 0) {
+      return 'E-AC3';
+    }
+    if (s.indexOf('AC3') >= 0) {
+      return 'AC3';
+    }
+    if (s.indexOf('DTS') >= 0) {
+      return 'DTS';
+    }
+    if (s.indexOf('TRUEHD') >= 0 || s.indexOf('MLP') >= 0) {
+      return 'TrueHD';
+    }
+    return '';
+  }
+
+  private showAudioWarn(codec: string): void {
+    this.audioWarn = '此版本音轨是 ' + codec + '，本机放不出声，可换 1080p 版本';
+    if (this.audioWarnTimer !== -1) {
+      clearTimeout(this.audioWarnTimer);
+    }
+    this.audioWarnTimer = setTimeout(() => {
+      this.audioWarnTimer = -1;
+      this.audioWarn = '';
+    }, 15000) as number;
+  }
+
+  private clearAudioWarn(): void {
+    if (this.audioWarnTimer !== -1) {
+      clearTimeout(this.audioWarnTimer);
+      this.audioWarnTimer = -1;
+    }
+    this.audioWarn = '';
   }
 
   /** 在 MKV 头里按 TrackNumber 找对应轨道；没解析到就返回 null */
@@ -1361,6 +1422,7 @@ struct Player {
     }
     this.disarmStallRecover();
     this.subText = '';
+    this.clearAudioWarn();
     // 换集/换线路后轨道表必须重读：新实例的 track_index 与上一集毫无关系
     this.subTracks = [];
     this.audTracks = [];
@@ -2846,6 +2908,27 @@ struct Player {
         .justifyContent(FlexAlign.End)
         .alignItems(HorizontalAlign.End)
         .padding({ right: 40, bottom: 120 })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      // 音轨编码提示：只在整片没有一条本机可解的音轨时出现，15 秒后自隐
+      if (this.audioWarn.length > 0) {
+        Column() {
+          Text(this.audioWarn)
+            .fontSize(17)
+            .fontColor('#FFD3A8')
+            .maxLines(2)
+            .textAlign(TextAlign.Center)
+            .padding({ left: 18, right: 18, top: 9, bottom: 10 })
+            .backgroundColor('#E61A0D03')
+            .borderRadius(10)
+            .border({ width: 1, color: '#66FF8A3D' })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Start)
+        .alignItems(HorizontalAlign.Center)
+        .padding({ top: 36 })
         .hitTestBehavior(HitTestMode.None)
       }
 
