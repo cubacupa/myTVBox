@@ -9,6 +9,7 @@ import { SiteDrop } from '../utils/GuardSite';
 import { LiveSrcProbe } from '../utils/LiveSrcProbe';
 import { SourceProbe, ProbeTarget } from '../utils/SourceProbe';
 import { MySitesStore } from '../utils/MySitesStore';
+import { BgmSiteStore } from '../utils/BgmSiteStore';
 import { PinStore } from '../utils/PinStore';
 import { DoubanAuth } from '../utils/DoubanAuth';
 import { NetDiskLogin } from '../utils/NetDiskLogin';
@@ -64,6 +65,9 @@ struct Settings {
   /** 番剧站：只有 type=9 的 Kazumi 规则站，和资源站分开列 */
   @State bgmSites: SiteCfg[] = [];
   @State bgmKey: string = '';
+  /** 点播源 / 番剧源下方的列表默认收起：这两处列表最长，一进来就占满整栏 */
+  @State vodListOpen: boolean = false;
+  @State bgmListOpen: boolean = false;
   @State dropped: number = 0;
   /** 被过滤的 spider 站与原因（点「已过滤」看） */
   @State droppedRows: SiteDrop[] = [];
@@ -93,7 +97,6 @@ struct Settings {
   // 家长锁：4 位 PIN，设置后点播页隐藏带敏感字样的二级分类
   @State pinHas: boolean = false;
   @State pinText: string = '';
-  @State pinMsg: string = '';
   // 清除 PIN 前先验证，避免别人一按就关掉家长锁
   @State pinClearOpen: boolean = false;
   @State pinClearInput: string = '';
@@ -613,22 +616,22 @@ struct Settings {
     const ctx = getContext(this) as common.Context;
     const v: string = this.pinText.trim();
     if (!/^\d{4}$/.test(v)) {
-      this.pinMsg = '请输入正好 4 位数字';
+      this.say('请输入正好 4 位数字');
       return;
     }
     if (!PinStore.set(ctx, v)) {
-      this.pinMsg = '保存失败：本地文件写不进去';
+      this.say('保存失败：本地文件写不进去');
       return;
     }
     this.pinText = '';
     this.pinHas = true;
-    this.pinMsg = 'PIN 已设置';
+    this.say('PIN 已设置');
   }
 
   /** 清除前先要 PIN：不验的话谁都能一按就关掉家长锁 */
   private askClearPin(): void {
     if (!this.pinHas) {
-      this.pinMsg = '还没有设置 PIN';
+      this.say('还没有设置 PIN');
       return;
     }
     this.pinClearInput = '';
@@ -648,7 +651,7 @@ struct Settings {
     this.pinClearOpen = false;
     this.pinClearInput = '';
     this.pinClearErr = '';
-    this.pinMsg = 'PIN 已清除';
+    this.say('PIN 已清除');
   }
 
   // ---------- Kazumi 规则站 ----------
@@ -676,30 +679,18 @@ struct Settings {
       const ctx = getContext(this) as common.Context;
       const site: SiteCfg = res.site;
       const api: string = site.api ?? '';
-      // 同一条规则重复添加时按 api 认定，别加出两个一模一样的站点
-      const exist: SiteCfg | null = this.siteByApi(api);
-      let msg: string;
-      if (MySitesStore.contains(ctx, api)) {
-        msg = MySitesStore.save(ctx, site);   // 自己收过的：规则可能更新了，原地换新
-      } else if (exist !== null) {
-        msg = '「' + exist.name + '」已在 Default 里';
-      } else {
-        msg = MySitesStore.save(ctx, site);
+      // 番剧站独立成池：不看当前点播源是谁，载入即可用、可播
+      const existed: boolean = BgmSiteStore.has(BgmSiteStore.idOf(site));
+      // 顺带收进「自己的 Default」，以后点播侧也能在 Default 里看到这条站
+      if (!MySitesStore.contains(ctx, api)) {
+        MySitesStore.save(ctx, site);
       }
-      // Default 是代码拼出来的，写盘后要重新解析一次，资源站列表才会多一行
-      if (BuiltinConfig.isBuiltin(AppState.configUrl)) {
-        ConfigStore.applyText(BuiltinConfig.text());
-        const fresh: SiteCfg | null = this.siteByApi(api);
-        if (fresh !== null) {
-          await ConfigStore.setSite(ctx, fresh);
-          msg += '，已切为当前站点';
-        }
-      } else {
-        msg += '（当前点播源不是 Default，切回 Default 才能看到）';
-      }
+      BgmSiteStore.add(site);
+      await ConfigStore.setBgmSite(ctx, site);
       this.sync();
       this.ruleText = '';
-      this.say(msg);
+      this.say((existed ? '已更新番剧站「' : '已加入番剧站「')
+        + ((site.name ?? '').trim().length > 0 ? site.name : api) + '」');
     } catch (e) {
       this.say('载入规则失败：' + (e as Error).message);
     } finally {
@@ -768,6 +759,40 @@ struct Settings {
     }
     .width('100%')
     .margin({ top: 12, bottom: 14 })
+  }
+
+  /**
+   * 列表收起 / 展开。文案在 builder 里读 this，参数按值传递不会跟着刷新。
+   * which = 'vod' | 'bgm'，两份列表各自独立。
+   */
+  @Builder
+  foldBtn(which: string) {
+    Row({ space: 6 }) {
+      Text(this.isOpen(which) ? '收起' : '展开')
+        .fontSize(13)
+        .fontColor('#C9C9D4')
+      Text(this.isOpen(which) ? '▴' : '▾')
+        .fontSize(10)
+        .fontColor('#6E6E7A')
+    }
+    .height(46)
+    .padding({ left: 16, right: 16 })
+    .borderRadius(12)
+    .backgroundColor('#22232C')
+    .border({ width: 1, color: '#33343F' })
+    .focusable(true)
+    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+    .onClick(() => {
+      if (which === 'vod') {
+        this.vodListOpen = !this.vodListOpen;
+      } else {
+        this.bgmListOpen = !this.bgmListOpen;
+      }
+    })
+  }
+
+  private isOpen(which: string): boolean {
+    return which === 'vod' ? this.vodListOpen : this.bgmListOpen;
   }
 
   /** 页面顶栏：标题 + 数据胶囊，右侧留给状态提示 */
@@ -962,6 +987,8 @@ struct Settings {
 
                 // 操作按钮另起一行：占满整行宽度后靠右对齐，挤在第一行会把地址框压没
                 Row() {
+                  this.foldBtn('vod')
+                  Blank()
                   Button(this.busy === 'vod' ? '载入中…' : '载入')
                     .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
                     .borderRadius(12)
@@ -985,7 +1012,7 @@ struct Settings {
                 }
 
                 // ---------- 已保存接口：不单独成卡，直接接在输入区下面 ----------
-                if (this.saved.length > 0) {
+                if (this.vodListOpen && this.saved.length > 0) {
                   Divider().color('#1A1B22').margin({ top: 16, bottom: 12 })
 
                   ForEach(this.saved, (a: SavedApi, idx: number) => {
@@ -1075,7 +1102,7 @@ struct Settings {
                 }
 
                 // ---------- 多仓仓库：和接口同属「来源」，跟在左列 ----------
-                if (this.rows.length > 0) {
+                if (this.vodListOpen && this.rows.length > 0) {
                   Row() {
                     Text('多仓仓库（共 ' + this.rows.length + ' 个 · 载入后作用在点播源）')
                       .fontSize(16).fontColor('#FF8A3D').fontWeight(FontWeight.Bold)
@@ -1124,10 +1151,11 @@ struct Settings {
               .border({ width: 1, color: C_LINE })
               .alignItems(HorizontalAlign.Start)
 
-              // ---------- Kazumi 规则站：输入框一张卡，番剧站列表直接接在下面 ----------
+              // ---------- 番剧源：输入框一张卡，番剧站列表直接接在下面 ----------
               // 番剧走独立链路：规则站按番剧建条目，没有苹果CMS 的分类树，
               // 混在资源站里会多出只有「最新更新」一类的站，点播也没法用。
               Column() {
+                this.section('番剧源 · 追番必用')
                 Row() {
                   TextInput({
                     text: this.ruleText,
@@ -1151,6 +1179,8 @@ struct Settings {
                 .width('100%')
 
                 Row() {
+                  this.foldBtn('bgm')
+                  Blank()
                   Button(this.ruleBusy ? '载入中…' : '载入')
                     .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
                     .borderRadius(12)
@@ -1168,6 +1198,7 @@ struct Settings {
                 .justifyContent(FlexAlign.End)
                 .margin({ top: 10 })
 
+                if (this.bgmListOpen) {
                 if (this.bgmSites.length > 0) {
                   Divider().color('#1A1B22').margin({ top: 16, bottom: 12 })
 
@@ -1199,49 +1230,6 @@ struct Settings {
                     + '番剧页只能在这类站里搜片，换一份带规则站的接口才会出现。')
                     .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
                 }
-              }
-              .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
-              .backgroundColor(C_CARD)
-              .borderRadius(20)
-              .border({ width: 1, color: C_LINE })
-              .alignItems(HorizontalAlign.Start)
-
-              // ---------- 家长锁 4 位 PIN ----------
-              Column() {
-                this.section('家长锁 · 4 位 PIN')
-
-                Row() {
-                  TextInput({ text: this.pinText, placeholder: '4 位数字' })
-                    .width(190).height(44).fontSize(15)
-                    .fontColor('#FFFFFF').placeholderColor('#5C5C68')
-                    .placeholderFont({ size: 15, weight: FontWeight.Normal })
-                    .backgroundColor('#14151C').borderRadius(12)
-                    // 数字键盘 + 圆点掩码：PIN 不明文显示
-                    .type(InputType.NUMBER_PASSWORD)
-                    .showPasswordIcon(false)
-                    .enableAutoFill(false)
-                    .inputFilter('[0-9]')
-                    .maxLength(4)
-                    .onChange((v: string) => { this.pinText = v; })
-                  Button('设置 / 修改')
-                    .height(44).fontSize(14).fontColor('#150A04')
-                    .backgroundColor('#FF8A3D').borderRadius(12)
-                    .margin({ left: 12 })
-                    .onClick(() => { this.savePin(); })
-                  Button('清除 PIN')
-                    .height(44).fontSize(14).fontColor('#B9B9C4')
-                    .backgroundColor('#232530').borderRadius(12)
-                    .margin({ left: 12 })
-                    .onClick(() => { this.askClearPin(); })
-                  Text(this.pinHas ? '● 已设置' : '○ 未设置')
-                    .fontSize(14).fontColor(this.pinHas ? '#7FD88A' : '#7E7E8A')
-                    .margin({ left: 16 })
-                }
-                .width('100%')
-
-                if (this.pinMsg) {
-                  Text(this.pinMsg).fontSize(13).fontColor('#7FD88A').width('100%').margin({ top: 6 })
                 }
               }
               .width('100%')
@@ -1332,39 +1320,115 @@ struct Settings {
               .backgroundColor(C_CARD)
               .borderRadius(20)
               .border({ width: 1, color: C_LINE })
-              // ---------- 账号（网盘 + 豆瓣，都在账号页里扫码） ----------
-              Column() {
-                this.section('账号 · 网盘与豆瓣')
-                Row({ space: 12 }) {
-                  Column({ space: 3 }) {
-                    Text(this.ndCount > 0 ? ('已登录 ' + this.ndCount + ' 个网盘') : '还没有登录任何网盘')
-                      .fontSize(14)
-                      .fontColor(this.ndCount > 0 ? '#7FD88A' : C_DIM)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(this.doubanHas ? '豆瓣已登录' : '豆瓣未登录（可选）')
-                      .fontSize(12)
-                      .fontColor(this.doubanHas ? '#7FD88A' : C_DIM)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+              // ---------- 家长锁 + 账号：并排各占一半，跟在直播源下面 ----------
+              // 用 Flex 而不是 Row：Row 的交叉轴不支持 Stretch，两张卡会一高一矮
+              Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Stretch }) {
+                // 家长锁：状态贴标题行居右
+                Column() {
+                  Row() {
+                    Row({ space: 9 }) {
+                      Row()
+                        .width(3)
+                        .height(13)
+                        .borderRadius(2)
+                        .backgroundColor(C_ACCENT)
+                      Text('家长锁 · PIN')
+                        .fontSize(13.5)
+                        .fontColor('#C9C9D4')
+                        .fontWeight(FontWeight.Medium)
+                    }
+                    Blank()
+                    Text(this.pinHas ? '● 已设置' : '○ 未设置')
+                      .fontSize(12.5)
+                      .fontColor(this.pinHas ? '#7FD88A' : '#7E7E8A')
                   }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
+                  .width('100%')
+                  .margin({ top: 12, bottom: 14 })
+
+                  Row({ space: 10 }) {
+                    TextInput({ text: this.pinText, placeholder: '4 位数字' })
+                      .layoutWeight(1)
+                      .height(44).fontSize(15)
+                      .fontColor('#FFFFFF').placeholderColor('#5C5C68')
+                      .placeholderFont({ size: 15, weight: FontWeight.Normal })
+                      .backgroundColor('#14151C').borderRadius(12)
+                      // 数字键盘 + 圆点掩码：PIN 不明文显示
+                      .type(InputType.NUMBER_PASSWORD)
+                      .showPasswordIcon(false)
+                      .enableAutoFill(false)
+                      .inputFilter('[0-9]')
+                      .maxLength(4)
+                      .onChange((v: string) => { this.pinText = v; })
+                    Button('保存')
+                      .height(44).fontSize(14).fontColor('#150A04')
+                      .backgroundColor('#FF8A3D').borderRadius(12)
+                      .onClick(() => { this.savePin(); })
+                  }
+                  .width('100%')
+
+                  Button('清除 PIN')
+                    .width('100%').height(42).fontSize(13).fontColor('#B9B9C4')
+                    .backgroundColor('#232530').borderRadius(12)
+                    .margin({ top: 10 })
+                    .onClick(() => { this.askClearPin(); })
+
+                }
+                .layoutWeight(1)
+                .alignSelf(ItemAlign.Stretch)
+                .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+                .backgroundColor(C_CARD)
+                .borderRadius(20)
+                .border({ width: 1, color: C_LINE })
+                .alignItems(HorizontalAlign.Start)
+
+                Row().width(14)
+
+                // 账号（网盘 + 豆瓣，都在账号页里扫码）
+                Column() {
+                  Row() {
+                    Row({ space: 9 }) {
+                      Row()
+                        .width(3)
+                        .height(13)
+                        .borderRadius(2)
+                        .backgroundColor(C_ACCENT)
+                      Text('账号 · 网盘')
+                        .fontSize(13.5)
+                        .fontColor('#C9C9D4')
+                        .fontWeight(FontWeight.Medium)
+                    }
+                    Blank()
+                    Text(this.doubanHas ? '豆瓣已登录' : '豆瓣未登录')
+                      .fontSize(12.5)
+                      .fontColor(this.doubanHas ? '#7FD88A' : '#7E7E8A')
+                  }
+                  .width('100%')
+                  .margin({ top: 12, bottom: 14 })
+
+                  Text(this.ndCount > 0 ? ('已登录 ' + this.ndCount + ' 个网盘') : '还没有登录任何网盘')
+                    .fontSize(13)
+                    .fontColor(this.ndCount > 0 ? '#7FD88A' : C_DIM)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Blank()
                   Button('账号登录')
-                    .height(42).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
-                    .borderRadius(12)
+                    .width('100%').height(42).fontSize(14).fontColor('#150A04')
+                    .backgroundColor('#FF8A3D').borderRadius(12)
+                    .margin({ top: 10 })
                     .onClick(() => {
                       router.pushUrl({ url: 'pages/NetDiskLogin' }).catch(() => {});
                     })
                 }
-                .width('100%')
-                .alignItems(VerticalAlign.Center)
+                .layoutWeight(1)
+                .alignSelf(ItemAlign.Stretch)
+                .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+                .backgroundColor(C_CARD)
+                .borderRadius(20)
+                .border({ width: 1, color: C_LINE })
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
-              .backgroundColor(C_CARD)
-              .borderRadius(20)
-              .border({ width: 1, color: C_LINE })
+
               // ---------- 资源站（只列可用） ----------
               Column() {
                 // 标题 + 体检按钮同一行，按钮居右。

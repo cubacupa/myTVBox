@@ -8,6 +8,7 @@ import { ConfigDecoder } from './ConfigDecoder';
 import { ApiStore, SavedApi } from './ApiStore';
 import { BuiltinConfig } from './BuiltinConfig';
 import { MySitesStore } from './MySitesStore';
+import { BgmSiteStore } from './BgmSiteStore';
 import { GuardSite } from './GuardSite';
 import { TvBoxConfig, SiteCfg, RepoCfg, RepoScanResult, LiveCfg } from '../model/TvBoxModels';
 
@@ -52,6 +53,8 @@ export class ConfigStore {
     }
     // 先把自己收集的站点灌进内置 Default，下面取 BuiltinConfig.text() 时才带得上
     MySitesStore.init(ctx);
+    // 番剧站池独立落盘：点播配置怎么换都不该把它冲掉
+    BgmSiteStore.init(ctx);
     const setText = FileStore.readText(ctx, F_SET);
     let st: Settings = { address: '', siteKey: '', repoName: '' };
     if (setText) {
@@ -147,6 +150,7 @@ export class ConfigStore {
         const c = ConfigParser.parse(cached);
         if (!c.isRepo) {
           AppState.lives = c.lives;
+          BgmSiteStore.absorb(c.sites);
         }
       } catch (e) {
         // 缓存坏了先空着，下面的 refreshLive 会补
@@ -290,6 +294,9 @@ export class ConfigStore {
     const cfg: TvBoxConfig | null = ConfigStore.tryParseConfig(text);
     if (cfg !== null && !cfg.isRepo) {
       AppState.lives = cfg.lives;
+      // 直播源这份配置里带的规则站也算数：用户把一份配置设成直播后，
+      // 里面的番剧站不该因为「它不是点播源」就丢掉
+      BgmSiteStore.absorb(cfg.sites);
       FileStore.writeText(ctx, F_LIVE, text);
       return;
     }
@@ -330,6 +337,9 @@ export class ConfigStore {
     if (cfg !== null) {
       AppState.lives = cfg.lives;
       count = cfg.lives.length;
+      // 把一份配置设成直播源，里面的规则站照样能当番剧站用：
+      // 直播只取 lives，但 sites 里的 type=9 顺手收进番剧池（不动点播站点）
+      BgmSiteStore.absorb(cfg.sites);
       FileStore.writeText(ctx, F_LIVE, text);
       ApiStore.save(ctx, finalName, addr);
       const site = AppState.currentSite;
@@ -462,6 +472,8 @@ export class ConfigStore {
         AppState.currentSite = usable[0];
       }
     }
+    // 这份配置里的规则站收进番剧池（换配置不会再把它们冲掉）
+    BgmSiteStore.absorb(cfg.sites);
     // 番剧站同理：换了接口就按 key 重新绑一次，绑不上落到新的第一个
     const bgm = AppState.bgmSites();
     if (AppState.bgmSite === null || AppState.bgmSite.type !== 9) {

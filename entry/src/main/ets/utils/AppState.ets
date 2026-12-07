@@ -29,6 +29,14 @@ export class AppState {
    * 会把点播页的站点也换掉，或者反过来点播页回落到一个没有分类的规则站。
    */
   static bgmSite: SiteCfg | null = null;
+  /**
+   * 番剧站池：从任何一次载入过的配置里吸出来的 type=9 站点，单独落盘
+   * （tvbox_bgm_sites.json，见 BgmSiteStore）。
+   *
+   * 番剧站不能只从「当前点播配置」里取——换点播源、或者把带规则站的配置
+   * 设成直播源，都会让番剧站凭空消失。两条链路各管各的。
+   */
+  static bgmPool: SiteCfg[] = [];
   static loaded: boolean = false;
   static err: string = '';
 
@@ -74,6 +82,16 @@ export class AppState {
   /** 番剧站：只有 type=9 的 Kazumi 规则站（番剧页、番剧站列表用这个） */
   static bgmSites(): SiteCfg[] {
     const out: SiteCfg[] = [];
+    for (const s of AppState.bgmPool) {
+      if (s.type === 9 && AppState.isUsable(s)) {
+        out.push(s);
+      }
+    }
+    if (out.length > 0) {
+      return out;
+    }
+    // 池子还空着（老版本升级上来第一次启动，盘上还没这个文件）→
+    // 先用当前配置里的规则站兜一次，applyText 会顺手把它们吸进池子
     for (const s of AppState.usableSites()) {
       if (s.type === 9) {
         out.push(s);
@@ -147,6 +165,12 @@ export class AppState {
 
   static findSite(key: string): SiteCfg | null {
     for (const s of AppState.cfg.sites) {
+      if (s.key === key) {
+        return s;
+      }
+    }
+    // 番剧站可能只活在池子里（当前点播配置里没有它），详情页按 key 找站要能找到
+    for (const s of AppState.bgmPool) {
       if (s.key === key) {
         return s;
       }
