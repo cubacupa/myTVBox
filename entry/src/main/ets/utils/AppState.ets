@@ -21,6 +21,14 @@ export class AppState {
   // 少两道可能静默失败的环节（文件写入失败时列表会空白）。
   static repos: RepoCfg[] = [];
   static currentSite: SiteCfg | null = null;
+  /**
+   * 番剧站（type=9 Kazumi 规则站）当前选中的那一个。
+   *
+   * 番剧是独立链路：站点集合和点播完全不同（规则站按番剧建条目），
+   * 所以当前站也单独记一份，不能和 currentSite 混用——否则在番剧页切站
+   * 会把点播页的站点也换掉，或者反过来点播页回落到一个没有分类的规则站。
+   */
+  static bgmSite: SiteCfg | null = null;
   static loaded: boolean = false;
   static err: string = '';
 
@@ -40,6 +48,34 @@ export class AppState {
     const out: SiteCfg[] = [];
     for (const s of AppState.cfg.sites) {
       if (AppState.isUsable(s)) {
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 点播站：可用的采集站（type 0/1 + 已适配的 guard 站），**不含番剧站**。
+   *
+   * type=9 规则站只有「按关键词搜索 / 按 id 取详情」，没有苹果CMS 的分类树，
+   * 塞进点播页会多出一个只有「最新更新」一类的站，纯属干扰。
+   * 点播页、资源站列表、资源站体检都用这个。
+   */
+  static vodSites(): SiteCfg[] {
+    const out: SiteCfg[] = [];
+    for (const s of AppState.usableSites()) {
+      if (s.type !== 9) {
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  /** 番剧站：只有 type=9 的 Kazumi 规则站（番剧页、番剧站列表用这个） */
+  static bgmSites(): SiteCfg[] {
+    const out: SiteCfg[] = [];
+    for (const s of AppState.usableSites()) {
+      if (s.type === 9) {
         out.push(s);
       }
     }
@@ -131,6 +167,7 @@ export class AppState {
     AppState.cfg = new TvBoxConfig();
     AppState.repos = [];
     AppState.currentSite = null;
+    AppState.bgmSite = null;
     AppState.liveUrl = '';
     AppState.liveName = '';
     AppState.lives = [];

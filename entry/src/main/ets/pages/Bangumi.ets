@@ -2,22 +2,28 @@ import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppState } from '../utils/AppState';
+import { ConfigStore } from '../utils/ConfigStore';
 import { SiteApi, VodListResult } from '../utils/SiteApi';
 import { SiteCfg } from '../model/TvBoxModels';
 import { VodItem } from '../model/VodItem';
 import { BangumiApi, BgmDay, BgmItem } from '../utils/BangumiApi';
 import { FileStore } from '../utils/FileStore';
 import { SideNav } from '../components/SideNav';
+import { PosterCard } from '../components/PosterCard';
 import { PRESS_OPACITY } from '../utils/UiFx';
 
 /**
- * 番剧页：Bangumi 每日放送（周历）。
+ * 番剧页。
  *
- * 只做「浏览 + 落地」两件事：上面按星期选一天，下面铺当天的番剧海报墙；
- * 点海报先按番剧名在当前站点搜一次，搜到才进详情（和首页豆瓣卡片同一条路径）。
- * 页面自己不存任何片源，也不碰收藏/记录——那些仍由详情页统一写。
+ * 两个入口，共用同一份「番剧站」选择：
+ *   1 日历追番 —— Bangumi 每日放送表。日历是全网统一的一份，和站点无关；
+ *      站点只负责「按番剧名把片子找出来」。点海报就在**当前番剧站**里搜，
+ *      搜不到就提示换站，不往采集站兜底。
+ *   2 番剧库 —— 像点播一样的海报墙：选中一个番剧站，看它的最新更新，
+ *      或者按关键词搜。只有 type=9 规则站出现在这里。
  *
- * 接口走 BangumiApi（内置镜像），原因写在 BangumiApi.ets 的头部注释里。
+ * 番剧站是独立链路：它不进点播页的站点列表，点播页也进不来这里。
+ * 页面自己不存片源，收藏/记录仍由详情页统一写（provider 记为 site）。
  */
 
 const C_BG: string = '#08090B';
@@ -51,6 +57,7 @@ interface WeekCache {
 @Entry
 @Component
 struct Bangumi {
+  // ---- 日历 ----
   @State days: BgmDay[] = [];
   @State sel: number = BangumiApi.todayWeekday();
   @State loading: boolean = false;
@@ -64,7 +71,28 @@ struct Bangumi {
   @State focusId: string = '';
   @State hoverId: string = '';
 
+  // ---- 番剧库 ----
+  @State tab: number = 0;
+  @State libItems: VodItem[] = [];
+  @State libPage: number = 1;
+  @State libPageCount: number = 1;
+  @State libTotal: number = 0;
+  @State libLoading: boolean = false;
+  @State libErr: string = '';
+  @State kw: string = '';
+  /** 已生效的搜索词；空表示在看最新更新 */
+  @State appliedKw: string = '';
+  /** 当前列表属于哪个站 / 哪种取法，用于判断要不要重拉 */
+  @State libSig: string = '';
+
+  // ---- 番剧站 ----
+  @State bgm: SiteCfg[] = [];
+  @State bgmKey: string = '';
+  @State showSites: boolean = false;
+
   aboutToAppear(): void {
+    this.refreshBgm();
+    this.kw = '';
     const fresh: boolean = weekCache.length > 0 && (Date.now() - weekAt) < CACHE_TTL_MS;
     if (fresh) {
       this.days = weekCache;
@@ -84,6 +112,63 @@ struct Bangumi {
     }
     this.load();
   }
+
+  onPageShow(): void {
+    this.refreshBgm();
+    if (this.tab === 1 && this.libSig.length === 0 && this.bgmKey.length > 0) {
+      this.loadLib(1);
+    }
+    if (this.days.length > 0) {
+      return;
+    }
+    this.load();
+  }
+
+  /** 从全局取一遍番剧站；配置可能在这期间换过 */
+  private refreshBgm(): void {
+    this.bgm = AppState.bgmSites();
+    const cur: SiteCfg | null = AppState.bgmSite;
+    this.bgmKey = cur === null ? (this.bgm.length > 0 ? this.bgm[0].key : '') : cur.key;
+    if (cur === null && this.bgm.length > 0) {
+      AppState.bgmSite = this.bgm[0];
+    }
+  }
+
+  private siteNow(): SiteCfg | null {
+    for (const s of this.bgm) {
+      if (s.key === this.bgmKey) {
+        return s;
+      }
+    }
+    return this.bgm.length > 0 ? this.bgm[0] : null;
+  }
+
+  private siteName(): string {
+    const s: SiteCfg | null = this.siteNow();
+    return s === null ? '未选番剧站' : s.name;
+  }
+
+  private async switchBgm(s: SiteCfg): Promise<void> {
+    this.showSites = false;
+    if (s.key === this.bgmKey) {
+      return;
+    }
+    this.bgmKey = s.key;
+    const ctx = getContext(this) as common.Context;
+    await ConfigStore.setBgmSite(ctx, s);
+    // 库是「某站的内容」，换站必然换库
+    this.libItems = [];
+    this.libPage = 1;
+    this.libPageCount = 1;
+    this.libTotal = 0;
+    this.libSig = '';
+    this.libErr = '';
+    if (this.tab === 1) {
+      this.loadLib(1);
+    }
+  }
+
+  // ---------- 日历数据 ----------
 
   /** 读盘上的周历缓存，过期返回空 */
   private readCache(): BgmDay[] {
@@ -124,13 +209,6 @@ struct Bangumi {
       n += d.items.length;
     }
     return n;
-  }
-
-  onPageShow(): void {
-    if (this.days.length > 0) {
-      return;
-    }
-    this.load();
   }
 
   /** 今天那天没片时退到最近一个有片的一天，别让首屏空着 */
@@ -192,58 +270,163 @@ struct Bangumi {
     this.note = t;
   }
 
-  // ---------- 搜索落地 ----------
+  /** 空态文案：日历 tab 与番剧库 tab 共用一个卡片，文案按当前状态实时算 */
+  private emptyTitle(): string {
+    if (this.tab === 0) {
+      return this.bgm.length === 0 ? '还没有番剧站' : '这天没有放送';
+    }
+    if (this.bgm.length === 0) {
+      return '还没有番剧站';
+    }
+    return this.appliedKw.length > 0 ? '没搜到' : '这个站暂时没内容';
+  }
+
+  private emptySub(): string {
+    if (this.tab === 0) {
+      return this.bgm.length === 0 ? '到设置里换一份带规则站的接口' : '换一天看看';
+    }
+    if (this.bgm.length === 0) {
+      return '到设置里换一份带规则站的接口';
+    }
+    return this.appliedKw.length > 0 ? '换个关键词或换个番剧站' : '试试上方搜番剧名';
+  }
+
+  // ---------- 番剧库 ----------
+
+  private async loadLib(page: number): Promise<void> {
+    const site: SiteCfg | null = this.siteNow();
+    if (site === null) {
+      this.libErr = '';
+      this.libItems = [];
+      return;
+    }
+    if (this.libLoading) {
+      return;
+    }
+    this.libLoading = true;
+    this.libErr = '';
+    const sig: string = site.key + '|' + this.appliedKw;
+    if (page === 1) {
+      this.libSig = sig;
+    }
+    const t0: number = Date.now();
+    try {
+      const r: VodListResult = this.appliedKw.length > 0
+        ? await SiteApi.search(site, this.appliedKw, page)
+        : await SiteApi.getList(site, '', page, '');
+      const add: VodItem[] = r.items;
+      this.libItems = page === 1 ? add : this.libItems.concat(add);
+      this.libPage = r.page;
+      this.libPageCount = r.pageCount;
+      this.libTotal = r.total;
+      hilog.info(0x0000, 'TVBOX_BGM', 'lib site=%{public}s kw=%{public}s p=%{public}d ret=%{public}d ms=%{public}d',
+        site.name, this.appliedKw, page, add.length, Date.now() - t0);
+      if (add.length === 0) {
+        this.libErr = this.appliedKw.length > 0
+          ? '「' + this.appliedKw + '」在这里没有结果'
+          : '这个站暂时没返回内容';
+      }
+    } catch (e) {
+      this.libErr = (e as Error).message;
+      hilog.error(0x0000, 'TVBOX_BGM', 'lib failed: %{public}s', this.libErr);
+    } finally {
+      this.libLoading = false;
+    }
+  }
+
+  private doSearch(): void {
+    const q: string = this.kw.trim();
+    if (q === this.appliedKw) {
+      return;
+    }
+    this.appliedKw = q;
+    this.libItems = [];
+    this.libPage = 1;
+    this.libPageCount = 1;
+    this.libTotal = 0;
+    this.libSig = '';
+    this.loadLib(1);
+  }
+
+  private clearSearch(): void {
+    this.kw = '';
+    if (this.appliedKw.length === 0) {
+      return;
+    }
+    this.appliedKw = '';
+    this.libItems = [];
+    this.libPage = 1;
+    this.libPageCount = 1;
+    this.libTotal = 0;
+    this.libSig = '';
+    this.loadLib(1);
+  }
+
+  private openLib(it: VodItem): void {
+    if (this.libLoading) {
+      return;
+    }
+    const id: string = it.vod_id === undefined ? '' : it.vod_id.toString();
+    if (id.length === 0) {
+      return;
+    }
+    const pic: string = it.vod_pic === undefined ? '' : it.vod_pic;
+    router.pushUrl({
+      url: 'pages/Detail',
+      params: { key: this.bgmKey, vodId: id, name: it.vod_name, pic: pic, content: '', dbId: '' }
+    }).catch(() => {});
+  }
+
+  // ---------- 日历 → 当前番剧站搜索 ----------
 
   /**
-   * 点海报：先到动漫站（Kazumi 规则站）找，找不到再退到当前采集站。
+   * 点日历海报：只在当前番剧站里搜。
    *
-   * 番剧的正确归属是动漫站——那里按番剧建条目，集数、季数都对得上；
-   * 综合采集站经常只上第一季，按番名搜第二个名字还能命中第一季的条目。
-   * 所以顺序不能反。
+   * 番剧的正确归属是番剧站——那里按番剧建条目，集数、季数都对得上；
+   * 综合采集站经常只上第一季。这条链路刻意不去采集站兜底：
+   * 搜不到就明确提示换站，而不是悄悄拿一个不相干的采集结果填进来。
    */
   private async pick(it: BgmItem): Promise<void> {
     if (this.busyName.length > 0) {
       return;
     }
-    const sites: SiteCfg[] = this.sourceSites();
-    if (sites.length === 0) {
-      this.noteOf('还没载入片源，去设置里配一份接口再点');
+    const site: SiteCfg | null = this.siteNow();
+    if (site === null) {
+      this.noteOf('还没选番剧站，去设置里加一份带规则站的接口');
       return;
     }
     this.busyName = it.name;
     this.note = '';
-    const q: string = this.coreName(it.name);
-    hilog.info(0x0000, 'TVBOX_BGM', 'pick id=%{public}d name=%{public}s q=%{public}s sites=%{public}d',
-      it.id, it.name, q, sites.length);
+    hilog.info(0x0000, 'TVBOX_BGM', 'pick id=%{public}d name=%{public}s site=%{public}s',
+      it.id, it.name, site.name);
     try {
-      for (const site of sites) {
+      // 番剧名经常是一整句（「你好，我是受心上人所托来做恋爱药的魔女。」），
+      // 站点按整串搜必然 0 结果，逐级降级：主名 → 前 6 字 → 全名，命中就停。
+      let seasonMiss: boolean = false;
+      for (const q of this.queries(it)) {
         const t0: number = Date.now();
-        let r: VodListResult | null = null;
-        try {
-          r = await SiteApi.search(site, q, 1);
-        } catch (e) {
-          hilog.error(0x0000, 'TVBOX_BGM', 'search site=%{public}s err=%{public}s',
-            site.name, (e as Error).message);
-          continue;
-        }
+        const r: VodListResult = await SiteApi.search(site, q, 1);
         const ms: number = Date.now() - t0;
-        const hit: VodItem | null = r.items.length === 0 ? null : this.bestMatch(r.items, q);
-        hilog.info(0x0000, 'TVBOX_BGM', 'search site=%{public}s type=%{public}d ret=%{public}d hit=%{public}s ms=%{public}d',
-          site.name, site.type, r.items.length, hit === null ? 'none' : hit.vod_name, ms);
+        // 打分一律拿 Bangumi 的全名：搜索词可能只是「你好」这种 2 字主名，
+        // 用它打分会把一堆不相干的片子都算前缀命中
+        const hit: VodItem | null = r.items.length === 0 ? null : this.bestMatch(r.items, it.name);
+        hilog.info(0x0000, 'TVBOX_BGM', 'search site=%{public}s q=%{public}s ret=%{public}d hit=%{public}s ms=%{public}d',
+          site.name, q, r.items.length, hit === null ? 'none' : hit.vod_name, ms);
         if (hit === null) {
           continue;
         }
         if (!this.seasonOk(it.name, hit.vod_name)) {
-          hilog.info(0x0000, 'TVBOX_BGM', 'skip %{public}s (季节不符)', hit.vod_name);
+          seasonMiss = true;
           continue;
         }
+        const id: string = hit.vod_id === undefined ? '' : hit.vod_id.toString();
         const pic: string = (hit.vod_pic === undefined ? '' : hit.vod_pic).length > 0
           ? (hit.vod_pic as string) : it.cover;
         router.pushUrl({
           url: 'pages/Detail',
           params: {
             key: site.key,
-            vodId: hit.vod_id.toString(),
+            vodId: id,
             name: hit.vod_name,
             pic: pic,
             content: it.summary,
@@ -252,34 +435,15 @@ struct Bangumi {
         }).catch(() => {});
         return;
       }
-      this.noteOf('动漫站里没找到《' + it.name + '》，可以换个站点再试');
+      this.noteOf(seasonMiss
+        ? '「' + site.name + '」只有别的季，换个番剧站再试'
+        : '「' + site.name + '」里没找到《' + it.name + '》，换个番剧站再试');
+    } catch (e) {
+      this.noteOf('搜索失败，换个番剧站再试');
+      hilog.error(0x0000, 'TVBOX_BGM', 'pick failed: %{public}s', (e as Error).message);
     } finally {
       this.busyName = '';
     }
-  }
-
-  /** 番剧先找动漫站（规则站），最多三个；再把当前采集站垫在最后 */
-  private sourceSites(): SiteCfg[] {
-    const out: SiteCfg[] = [];
-    const all: SiteCfg[] = AppState.usableSites();
-    for (const s of all) {
-      if (SiteApi.isKazumi(s) && out.length < 3) {
-        out.push(s);
-      }
-    }
-    const cur: SiteCfg | null = AppState.currentSite;
-    if (cur !== null) {
-      let dup: boolean = false;
-      for (const s of out) {
-        if (s.key === cur.key) {
-          dup = true;
-        }
-      }
-      if (!dup) {
-        out.push(cur);
-      }
-    }
-    return out;
   }
 
   /**
@@ -313,10 +477,8 @@ struct Bangumi {
   }
 
   /**
-   * 搜索词逐级降级。
-   * Bangumi 的中文名经常带一长串副标题（「××转生为××的弑神武人华丽无双录」），
-   * 站点按整串搜常用 0 结果。先全名，再按标点切掉副标题，再退到前 8 / 前 5 个字，
-   * 最后用日文原名，命中一个就停。
+   * 搜索词逐级降级：主名 → 前 6 字 → 全名，命中一个就停。
+   * Bangumi 的中文名经常带一长串副标题，整串搜常用 0 结果。
    */
   private queries(it: BgmItem): string[] {
     const out: string[] = [];
@@ -326,11 +488,14 @@ struct Bangumi {
         out.push(t);
       }
     };
-    const core: string = this.coreName(it.name);
-    push(core);
-    if (core.length > 6) {
-      push(core.substring(0, 6));
+    // 1 主名（第一个副标题段，可能只有 2 个字，如「你好」）
+    push(this.coreName(it.name));
+    // 2 去掉标点的前 6 个字：站点搜索不吃逗号，整串「你好，我是受…」搜不到
+    const bare: string = this.normTitle(it.name);
+    if (bare.length >= 4 && bare !== it.name) {
+      push(bare.substring(0, Math.min(6, bare.length)));
     }
+    // 3 全名兜底
     push(it.name);
     return out;
   }
@@ -340,7 +505,8 @@ struct Bangumi {
     const noParen: string = name
       .replace(/[（(【\[][^）)】\]]*[）)】\]]/g, '')
       .trim();
-    const parts: string[] = noParen.split(/[：:·‧・~～—－|｜\/／\s]+/);
+    // 中文逗号/顿号/句号也要切：番剧名常是「你好，我是受心上人所托…」这种整句
+    const parts: string[] = noParen.split(/[：:，,、。！？!?·‧・~～—－|｜\/／\s]+/);
     let first: string = '';
     for (const p of parts) {
       if (p.trim().length > 0) {
@@ -348,7 +514,7 @@ struct Bangumi {
         break;
       }
     }
-    if (first.length >= 4) {
+    if (first.length >= 2) {
       return first;
     }
     return noParen.length > 0 ? noParen : name;
@@ -388,7 +554,7 @@ struct Bangumi {
   }
 
   private normTitle(s: string): string {
-    return s.replace(/[\s·:：\-—_()（）\[\]【】]/g, '').toLowerCase();
+    return s.replace(/[\s·:：\-—_()（）\[\]【】，,。！？!?、]/g, '').toLowerCase();
   }
 
   // ---------- UI ----------
@@ -406,27 +572,82 @@ struct Bangumi {
         .padding({ left: 9, right: 9, top: 3, bottom: 3 })
         .borderRadius(7)
         .backgroundColor('#1FFF8A3D')
-      Text(this.srcName.length > 0 ? this.srcName : (this.loading ? '正在取放送表…' : ''))
+      Text(this.tab === 0
+        ? (this.srcName.length > 0 ? this.srcName : (this.loading ? '正在取放送表…' : ''))
+        : (this.libTotal > 0 ? '共 ' + this.libTotal.toString() + ' 部' : ''))
         .fontSize(12.5)
         .fontColor(C_SUB)
       Blank()
-      if (this.loading) {
-        Text('加载中')
-          .fontSize(12.5)
-          .fontColor(C_DIM)
-      } else {
-        Text('刷新')
+
+      // 番剧站：两个 tab 共用这一个选择
+      Row({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.play_square_stack_fill'))
           .fontSize(13)
-          .fontColor('#C9C9D4')
+          .fontColor(['#FFB37A'])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        Text(this.siteName())
+          .fontSize(13)
+          .fontColor(this.bgm.length > 0 ? '#FFB37A' : '#FF9A9A')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.bgm.length > 1 ? '▾' : '')
+          .fontSize(11)
+          .fontColor('#8E8E9A')
+      }
+      .height(34)
+      .constraintSize({ maxWidth: 260 })
+      .padding({ left: 13, right: 13 })
+      .borderRadius(11)
+      .backgroundColor(this.hoverId === 'st' ? '#2EFF8A3D' : '#1AFF8A3D')
+      .border({ width: 1, color: '#73FF8A3D' })
+      .margin({ right: 6 })
+      .focusable(true)
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+      .onHover((isHover: boolean) => {
+        this.hoverId = isHover ? 'st' : '';
+      })
+      .onClick(() => {
+        if (this.bgm.length === 0) {
+          this.noteOf('没有番剧站：去设置里换一份带规则站的接口');
+          return;
+        }
+        this.showSites = !this.showSites;
+      })
+
+      if (this.tab === 0) {
+        if (this.loading) {
+          Text('加载中')
+            .fontSize(12.5)
+            .fontColor(C_DIM)
+        } else {
+          Text('刷新')
+            .fontSize(13)
+            .fontColor('#C9C9D4')
+            .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+            .borderRadius(10)
+            .backgroundColor('#14FFFFFF')
+            .border({ width: 1, color: '#22FFFFFF' })
+            .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => {
+              weekAt = 0;
+              this.load();
+            })
+        }
+      } else {
+        Text(this.libLoading ? '加载中' : '刷新')
+          .fontSize(13)
+          .fontColor(this.libLoading ? C_DIM : '#C9C9D4')
           .padding({ left: 14, right: 14, top: 7, bottom: 7 })
           .borderRadius(10)
           .backgroundColor('#14FFFFFF')
           .border({ width: 1, color: '#22FFFFFF' })
-          .focusable(true)
+          .focusable(!this.libLoading)
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
           .onClick(() => {
-            weekAt = 0;
-            this.load();
+            this.libItems = [];
+            this.libSig = '';
+            this.loadLib(1);
           })
       }
     }
@@ -435,6 +656,57 @@ struct Bangumi {
     .width('100%')
     .padding({ left: 44, right: 36 })
     .margin({ top: 20 })
+  }
+
+  /** 两个入口：日历追番 / 番剧库 */
+  @Builder
+  tabBar() {
+    Row({ space: 8 }) {
+      ForEach([0, 1], (i: number) => {
+        Row({ space: 6 }) {
+          SymbolGlyph(i === 0 ? $r('sys.symbol.calendar') : $r('sys.symbol.square_grid_2x2'))
+            .fontSize(13)
+            .fontColor([this.tab === i ? '#150A04' : '#B9B9C4'])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          Text(i === 0 ? '日历追番' : '番剧库')
+            .fontSize(13)
+            .fontWeight(this.tab === i ? FontWeight.Bold : FontWeight.Normal)
+            .fontColor(this.tab === i ? '#150A04' : '#D5D5DE')
+        }
+        .height(34)
+        .padding({ left: 15, right: 15 })
+        .borderRadius(11)
+        .backgroundColor(this.tab === i ? '#FF8A3D'
+          : (this.hoverId === 'tb' + i ? '#1FFFFFFF' : '#12131A'))
+        .border({ width: 1, color: this.tab === i ? '#FFB37A' : C_LINE })
+        .focusable(true)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+        .onHover((isHover: boolean) => {
+          this.hoverId = isHover ? 'tb' + i : '';
+        })
+        .onClick(() => {
+          if (this.tab === i) {
+            return;
+          }
+          this.tab = i;
+          this.note = '';
+          if (i === 1 && this.libSig.length === 0) {
+            this.loadLib(1);
+          }
+        })
+      }, (i: number) => 'tab' + i)
+
+      Blank()
+
+      if (this.tab === 0 && this.bgm.length > 1) {
+        Text('点右上角换番剧站')
+          .fontSize(11.5)
+          .fontColor('#5F5F6B')
+      }
+    }
+    .width('100%')
+    .padding({ left: 44, right: 36 })
+    .margin({ top: 10, bottom: 12 })
   }
 
   /** 星期选择：7 个 chip，选中是橙色，今天多一个小圆点 */
@@ -477,6 +749,90 @@ struct Bangumi {
     .width('100%')
     .padding({ left: 44, right: 36 })
     .margin({ top: 6, bottom: 14 })
+  }
+
+  /** 番剧库的工具条：搜索框 + 当前取法 */
+  @Builder
+  libBar() {
+    Row({ space: 10 }) {
+      Row({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.magnifyingglass'))
+          .fontSize(14)
+          .fontColor(['#8E8E9A'])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        TextInput({ text: this.kw, placeholder: '搜番剧名' })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .fontColor('#FFFFFF')
+          .placeholderColor('#6E6E7A')
+          .placeholderFont({ size: 14 })
+          .caretColor('#FF8A3D')
+          .backgroundColor(Color.Transparent)
+          .borderWidth(0)
+          .onChange((v: string) => {
+            this.kw = v;
+          })
+          .onSubmit(() => {
+            this.doSearch();
+          })
+        if (this.kw.length > 0) {
+          Text('查')
+            .fontSize(12.5)
+            .fontColor('#150A04')
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .borderRadius(9)
+            .backgroundColor('#FF8A3D')
+            .focusable(true)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => { this.doSearch(); })
+        }
+      }
+      .width(360)
+      .height(44)
+      .padding({ left: 13, right: 8 })
+      .borderRadius(12)
+      .backgroundColor('#14151C')
+      .border({ width: 1, color: '#232430' })
+
+      if (this.appliedKw.length > 0) {
+        Text('搜索结果：' + this.appliedKw)
+          .fontSize(12.5)
+          .fontColor('#FFB37A')
+          .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+          .borderRadius(9)
+          .backgroundColor('#1AFF8A3D')
+        Text('清空')
+          .fontSize(12)
+          .fontColor('#B9B9C4')
+          .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+          .borderRadius(9)
+          .backgroundColor('#14FFFFFF')
+          .focusable(true)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+          .onClick(() => { this.clearSearch(); })
+      } else {
+        Text('最新更新')
+          .fontSize(12.5)
+          .fontColor('#FFB37A')
+          .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+          .borderRadius(9)
+          .backgroundColor('#1AFF8A3D')
+      }
+
+      Blank()
+
+      if (this.libItems.length > 0) {
+        Text(this.libTotal > 0
+          ? '已出 ' + this.libItems.length.toString() + ' / ' + this.libTotal.toString()
+          : '已出 ' + this.libItems.length.toString())
+          .fontSize(11.5)
+          .fontColor('#5F5F6B')
+      }
+    }
+    .width('100%')
+    .padding({ left: 44, right: 36 })
+    .margin({ top: 4, bottom: 14 })
   }
 
   /** 单张番剧卡：封面 + 评分角标 + 名称（最多两行） */
@@ -559,7 +915,7 @@ struct Bangumi {
   @Builder
   loadingCard() {
     Column({ space: 10 }) {
-      Text('正在取放送表…')
+      Text(this.tab === 0 ? '正在取放送表…' : '正在取列表…')
         .fontSize(15)
         .fontColor('#C9C9D4')
       Text('第一次可能要等几秒')
@@ -575,13 +931,14 @@ struct Bangumi {
     .border({ width: 1, color: C_LINE })
   }
 
+  /** 空态卡：文案在 Builder 里读 this，参数按值传递不会随状态刷新 */
   @Builder
-  emptyDay() {
+  emptyCard() {
     Column({ space: 10 }) {
-      Text('这天没有放送')
+      Text(this.emptyTitle())
         .fontSize(15)
         .fontColor('#C9C9D4')
-      Text('换一天看看')
+      Text(this.emptySub())
         .fontSize(12.5)
         .fontColor(C_DIM)
     }
@@ -625,6 +982,114 @@ struct Bangumi {
     .border({ width: 1, color: C_LINE })
   }
 
+  /** 日历 tab 的内容 */
+  @Builder
+  calendarBody() {
+    Column() {
+      this.weekBar()
+      Scroll() {
+        Column({ space: ROW_GAP }) {
+          if (this.days.length === 0 && this.loading) {
+            this.loadingCard()
+          } else if (this.dayOf(this.sel) === null
+            || (this.dayOf(this.sel) as BgmDay).items.length === 0) {
+            this.emptyCard()
+          } else {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+              ForEach((this.dayOf(this.sel) as BgmDay).items, (it: BgmItem) => {
+                Column() {
+                  this.card(it)
+                }
+                .margin({ right: COL_GAP, bottom: ROW_GAP })
+              }, (it: BgmItem) => 'bg' + it.id)
+            }
+            .width('100%')
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ left: 44, right: 36 })
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .align(Alignment.TopStart)
+    }
+    .layoutWeight(1)
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  /** 番剧库 tab 的内容：选中站的列表 / 搜索结果 */
+  @Builder
+  libBody() {
+    Column() {
+      this.libBar()
+      Scroll() {
+        Column({ space: ROW_GAP }) {
+          if (this.bgm.length === 0) {
+            this.emptyCard()
+          } else if (this.libItems.length === 0 && this.libLoading) {
+            this.loadingCard()
+          } else if (this.libItems.length === 0) {
+            this.emptyCard()
+          } else {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+              ForEach(this.libItems, (it: VodItem) => {
+                Column() {
+                  PosterCard({
+                    item: it,
+                    cardW: CARD_W,
+                    cardH: CARD_H,
+                    onSelect: () => { this.openLib(it); }
+                  })
+                }
+                .margin({ right: COL_GAP, bottom: ROW_GAP })
+              }, (it: VodItem) => this.libSig + '|' + (it.vod_id === undefined ? '' : it.vod_id.toString()))
+            }
+            .width('100%')
+
+            if (this.libErr.length > 0) {
+              Text(this.libErr)
+                .fontSize(12.5)
+                .fontColor(C_SUB)
+                .width('100%')
+                .margin({ top: 2 })
+            }
+            if (this.libPage < this.libPageCount) {
+              Row() {
+                Text(this.libLoading ? '加载中…' : '加载更多')
+                  .fontSize(13.5)
+                  .fontColor(this.libLoading ? C_DIM : '#FFB37A')
+                  .padding({ left: 26, right: 26, top: 11, bottom: 11 })
+                  .borderRadius(12)
+                  .backgroundColor('#1AFF8A3D')
+                  .border({ width: 1, color: '#4DFF8A3D' })
+              }
+              .width('100%')
+              .justifyContent(FlexAlign.Center)
+              .focusable(!this.libLoading)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+              .onClick(() => {
+                if (!this.libLoading) {
+                  this.loadLib(this.libPage + 1);
+                }
+              })
+            }
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ left: 44, right: 36, bottom: 20 })
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .align(Alignment.TopStart)
+    }
+    .layoutWeight(1)
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Column()
@@ -639,41 +1104,18 @@ struct Bangumi {
         SideNav({ active: 8 })
         Column() {
           this.pageHeader()
-          this.weekBar()
+          this.tabBar()
 
-          if (this.err.length > 0) {
+          if (this.tab === 0 && this.err.length > 0) {
             Column() {
               this.errCard()
             }
             .width('100%')
             .padding({ left: 44, right: 36 })
+          } else if (this.tab === 0) {
+            this.calendarBody()
           } else {
-            Scroll() {
-              Column({ space: ROW_GAP }) {
-                if (this.days.length === 0 && this.loading) {
-                  this.loadingCard()
-                } else if (this.dayOf(this.sel) === null
-                  || (this.dayOf(this.sel) as BgmDay).items.length === 0) {
-                  this.emptyDay()
-                } else {
-                  Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-                    ForEach((this.dayOf(this.sel) as BgmDay).items, (it: BgmItem) => {
-                      Column() {
-                        this.card(it)
-                      }
-                      .margin({ right: COL_GAP, bottom: ROW_GAP })
-                    }, (it: BgmItem) => 'bg' + it.id)
-                  }
-                  .width('100%')
-                }
-              }
-              .width('100%')
-              .alignItems(HorizontalAlign.Start)
-              .padding({ left: 44, right: 36 })
-            }
-            .layoutWeight(1)
-            .scrollBar(BarState.Off)
-            .align(Alignment.TopStart)
+            this.libBody()
           }
 
           if (this.note.length > 0) {
@@ -693,6 +1135,67 @@ struct Bangumi {
       }
       .width('100%')
       .height('100%')
+
+      // ---------- 番剧站下拉：贴着顶部按钮正下方展开 ----------
+      if (this.showSites) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#01000000')
+          .onClick(() => { this.showSites = false; })
+
+        Column() {
+          Text('番剧站')
+            .fontSize(12)
+            .fontColor('#7E7E8A')
+            .width('100%')
+            .padding({ left: 4 })
+            .margin({ bottom: 9 })
+
+          List({ space: 6 }) {
+            ForEach(this.bgm, (s: SiteCfg) => {
+              ListItem() {
+                Text(s.name)
+                  .fontSize(15)
+                  .fontColor(s.key === this.bgmKey ? '#FFB37A' : '#DDDDE6')
+                  .width('100%')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .padding({ left: 14, right: 12, top: 11, bottom: 11 })
+                  .backgroundColor(s.key === this.bgmKey ? '#22FF8A3D' : Color.Transparent)
+                  .borderRadius(11)
+                  .border({
+                    width: 1,
+                    color: s.key === this.bgmKey ? '#73FF8A3D' : Color.Transparent
+                  })
+                  .focusable(true)
+                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                  .onHover((isHover: boolean) => {
+                    this.hoverId = isHover ? 'si' + s.key : '';
+                  })
+                  .onClick(() => { this.switchBgm(s); })
+              }
+            }, (s: SiteCfg) => 'sx' + s.key)
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: 320 })
+          .scrollBar(BarState.Off)
+
+          Text('只有规则站（type 9）在这里')
+            .fontSize(10.5)
+            .fontColor('#5F5F6B')
+            .width('100%')
+            .padding({ left: 4 })
+            .margin({ top: 10 })
+        }
+        .width(300)
+        .padding(16)
+        .backgroundColor('#14151C')
+        .border({ width: 1, color: '#1AFFFFFF' })
+        .borderRadius(18)
+        .shadow({ radius: 44, color: '#B3000000', offsetX: 0, offsetY: 18 })
+        .position({ x: 944, y: 88 })
+      }
     }
     .width('100%')
     .height('100%')

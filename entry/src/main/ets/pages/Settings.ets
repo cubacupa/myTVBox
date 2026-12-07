@@ -60,6 +60,9 @@ struct Settings {
 
   @State saved: SavedApi[] = [];
   @State sites: SiteCfg[] = [];
+  /** 番剧站：只有 type=9 的 Kazumi 规则站，和资源站分开列 */
+  @State bgmSites: SiteCfg[] = [];
+  @State bgmKey: string = '';
   @State dropped: number = 0;
   /** 被过滤的 spider 站与原因（点「已过滤」看） */
   @State droppedRows: SiteDrop[] = [];
@@ -162,7 +165,9 @@ struct Settings {
     this.liveAddr = AppState.liveUrl;
     this.liveName = AppState.liveName;
     this.liveAutoName = AppState.liveName;
-    this.sites = AppState.usableSites();
+    this.sites = AppState.vodSites();
+    this.bgmSites = AppState.bgmSites();
+    this.bgmKey = AppState.bgmSite === null ? '' : AppState.bgmSite.key;
     this.dropped = AppState.droppedSites();
     this.droppedRows = AppState.droppedGuardList();
     this.lives = AppState.lives;
@@ -204,6 +209,9 @@ struct Settings {
     for (const s of this.sites) {
       out.push({ url: s.api, name: s.name });
     }
+    for (const s of this.bgmSites) {
+      out.push({ url: s.api, name: s.name });
+    }
     for (const l of this.lives) {
       out.push({ url: l.url, name: l.name });
     }
@@ -231,6 +239,7 @@ struct Settings {
   private refreshSourceLists(): void {
     this.saved = this.saved.slice();
     this.sites = this.sites.slice();
+    this.bgmSites = this.bgmSites.slice();
     this.lives = this.lives.slice();
     this.rows = this.rows.slice();
   }
@@ -544,6 +553,18 @@ struct Settings {
     await ConfigStore.setSite(ctx, s);
     this.curKey = s.key;
     this.say('已切换到「' + s.name + '」，回点播页刷新即可');
+  }
+
+  /** 切换番剧站：只动番剧链路，点播当前站保持不变 */
+  private async useBgmSite(s: SiteCfg): Promise<void> {
+    if (s.type !== 9) {
+      this.say('「' + s.name + '」不是番剧站');
+      return;
+    }
+    const ctx = getContext(this) as common.Context;
+    await ConfigStore.setBgmSite(ctx, s);
+    this.bgmKey = s.key;
+    this.say('番剧站已切到「' + s.name + '」');
   }
 
   private delMySite(s: SiteCfg): void {
@@ -1411,6 +1432,49 @@ struct Settings {
                     .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
                 }
 
+              }
+              .width('100%')
+              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+              .backgroundColor(C_CARD)
+              .borderRadius(20)
+              .border({ width: 1, color: C_LINE })
+              .alignItems(HorizontalAlign.Start)
+
+              // ---------- 番剧站（type 9 规则站，和资源站分开列） ----------
+              // 番剧走独立链路：规则站按番剧建条目，没有苹果CMS 的分类树，
+              // 混在资源站里会多出只有「最新更新」一类的站，点播也没法用。
+              Column() {
+                this.section('番剧站 · 番剧页专用')
+
+                if (this.bgmSites.length > 0) {
+                  ForEach(this.bgmSites, (s: SiteCfg) => {
+                    Row() {
+                      Text(s.name).fontSize(15)
+                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#E4E4EC')
+                        .layoutWeight(1).maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : '规则站')
+                        .fontSize(12)
+                        .fontColor('#8E8E9A')
+                        .margin({ right: 8 })
+                      Text(s.key === this.bgmKey ? '当前' : '切换')
+                        .fontSize(12)
+                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#7FD88A')
+                    }
+                    .width('100%')
+                    .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+                    .backgroundColor(s.key === this.bgmKey ? '#241A0D' : '#14151C')
+                    .borderRadius(12)
+                    .margin({ bottom: 8 })
+                    .focusable(true)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                    .onClick(() => { this.useBgmSite(s); })
+                  }, (s: SiteCfg, idx: number) => 'bgm' + idx + '|' + s.key)
+                } else {
+                  Text('这份配置里没有番剧站（type 9 规则站）。'
+                    + '番剧页只能在这类站里搜片，换一份带规则站的接口才会出现。')
+                    .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
+                }
               }
               .width('100%')
               .padding({ left: 20, right: 20, top: 6, bottom: 18 })

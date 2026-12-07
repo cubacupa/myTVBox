@@ -324,7 +324,7 @@ struct Index {
     this.refreshMy();
     if (BuiltinConfig.isBuiltin(AppState.configUrl)) {
       ConfigStore.applyText(BuiltinConfig.text());
-      this.sites = AppState.usableSites();
+      this.sites = AppState.vodSites();
       const cur: SiteCfg | null = AppState.currentSite;
       this.siteKey = cur === null ? '' : cur.key;
       this.siteName = cur === null ? '' : cur.name;
@@ -421,7 +421,7 @@ struct Index {
       this.err = (e as Error).message;
     }
     this.refreshMy();
-    this.sites = AppState.usableSites();
+    this.sites = AppState.vodSites();
     const site = AppState.currentSite;
     if (site === null) {
       this.needConfig = true;

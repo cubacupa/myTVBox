@@ -30,6 +30,8 @@ interface Settings {
   // 独立直播源（老版本没有这两个字段）
   liveAddress?: string;
   liveName?: string;
+  /** 番剧站（type=9 规则站）的当前选中项，和点播站点各记各的 */
+  bgmKey?: string;
 }
 
 export class ConfigStore {
@@ -97,10 +99,15 @@ export class ConfigStore {
         ? BuiltinConfig.text() : cached;
       ConfigStore.applyText(effective);
       ConfigStore.pickSite(st.siteKey);
+      ConfigStore.pickBgmSite(st.bgmKey ?? '');
       // 旧设置里记的站点 key 在新配置中已不存在（例如被删掉的 ffzy），
       // pickSite 已回落到第一个可用站点，把设置文件里的旧 key 一并洗掉。
       if (AppState.currentSite !== null && AppState.currentSite.key !== (st.siteKey ?? '')) {
         ConfigStore.writeSettings(ctx, AppState.currentSite.key, AppState.repoName);
+      }
+      if (AppState.bgmSite !== null && AppState.bgmSite.key !== (st.bgmKey ?? '')) {
+        ConfigStore.writeSettings(ctx, AppState.currentSite === null ? '' : AppState.currentSite.key,
+          AppState.repoName);
       }
       // 顺手恢复多仓仓库列表（有缓存时不必等联网）
       ConfigStore.loadRepoCache(ctx);
@@ -119,6 +126,7 @@ export class ConfigStore {
       AppState.err = (e as Error).message;
     }
     ConfigStore.pickSite(st.siteKey);
+    ConfigStore.pickBgmSite(st.bgmKey ?? '');
     ConfigStore.restoreLive(ctx);
     AppState.loaded = true;
   }
@@ -442,8 +450,9 @@ export class ConfigStore {
     if (!AppState.hasOwnLive()) {
       AppState.lives = cfg.lives;
     }
-    const usable = AppState.usableSites();
-    if (AppState.currentSite === null || !AppState.isUsable(AppState.currentSite)) {
+    const usable = AppState.vodSites();
+    if (AppState.currentSite === null || !AppState.isUsable(AppState.currentSite)
+      || AppState.currentSite.type === 9) {
       AppState.currentSite = usable.length > 0 ? usable[0] : null;
     } else {
       // 站点对象可能已被替换，按 key 重新绑定
@@ -453,10 +462,19 @@ export class ConfigStore {
         AppState.currentSite = usable[0];
       }
     }
+    // 番剧站同理：换了接口就按 key 重新绑一次，绑不上落到新的第一个
+    const bgm = AppState.bgmSites();
+    if (AppState.bgmSite === null || AppState.bgmSite.type !== 9) {
+      AppState.bgmSite = bgm.length > 0 ? bgm[0] : null;
+    } else {
+      const again = AppState.findSite(AppState.bgmSite.key);
+      AppState.bgmSite = again !== null && again.type === 9
+        ? again : (bgm.length > 0 ? bgm[0] : null);
+    }
   }
 
   static pickSite(key: string): void {
-    const usable = AppState.usableSites();
+    const usable = AppState.vodSites();
     if (usable.length === 0) {
       AppState.currentSite = null;
       return;
@@ -473,6 +491,26 @@ export class ConfigStore {
   static async setSite(ctx: common.Context, site: SiteCfg): Promise<void> {
     AppState.currentSite = site;
     ConfigStore.writeSettings(ctx, site.key, AppState.repoName);
+  }
+
+  /** 番剧站单独切换：只动 bgmSite，不影响点播当前站 */
+  static async setBgmSite(ctx: common.Context, site: SiteCfg): Promise<void> {
+    AppState.bgmSite = site;
+    const vod: string = AppState.currentSite === null ? '' : AppState.currentSite.key;
+    ConfigStore.writeSettings(ctx, vod, AppState.repoName);
+  }
+
+  /** 番剧站回落：按 key 找，找不到用第一个 */
+  static pickBgmSite(key: string): void {
+    const list = AppState.bgmSites();
+    AppState.bgmSite = null;
+    for (const s of list) {
+      if (s.key === key) {
+        AppState.bgmSite = s;
+        return;
+      }
+    }
+    AppState.bgmSite = list.length > 0 ? list[0] : null;
   }
 
   static async clearAll(ctx: common.Context): Promise<void> {
@@ -612,7 +650,8 @@ export class ConfigStore {
       repoName: repoName,
       apiName: AppState.configName,
       liveAddress: AppState.hasOwnLive() ? AppState.liveUrl : '',
-      liveName: AppState.hasOwnLive() ? AppState.liveName : ''
+      liveName: AppState.hasOwnLive() ? AppState.liveName : '',
+      bgmKey: AppState.bgmSite === null ? '' : AppState.bgmSite.key
     };
     FileStore.writeText(ctx, F_SET, JSON.stringify(st));
   }
