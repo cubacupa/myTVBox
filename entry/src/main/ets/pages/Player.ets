@@ -176,8 +176,16 @@ struct Player {
   @State subTracks: TrackItem[] = [];
   /** 片源里的音轨；空 = 单音轨，菜单不出「音轨」段 */
   @State audTracks: TrackItem[] = [];
-  /** 当前选中的字幕轨号；-1 = 字幕关闭 */
+  /** 当前选中的字幕轨号；-1 = 没问到引擎选中的是哪条 */
   @State curSub: number = -1;
+  /**
+   * 字幕开关（用户意愿）。和 curSub 彻底解耦：
+   * 部分片源 getTrackDescription() 不返回字幕轨（0 sub），但引擎照样推 subtitleUpdate，
+   * 若拿 curSub<0 当「字幕关闭」判据，这类片的字幕会被全部丢弃。
+   */
+  @State subOn: boolean = true;
+  /** 引擎推过字幕、或轨道表里报过字幕轨；用来决定控制条画不画「字幕」按钮 */
+  @State subSeen: boolean = false;
   /** 当前选中的音轨号；-1 = 未知（引擎自己选的，没问出来） */
   @State curAud: number = -1;
   /** 字幕/音轨选择菜单是否展开 */
@@ -594,10 +602,15 @@ struct Player {
         hilog.info(DOMAIN, TAG, 'subtitle %{public}dms: %{public}s', info.startTime ?? 0,
           t.length > 60 ? t.substring(0, 60) : t);
         // 用户在菜单里关掉字幕后，引擎可能仍在推这条轨（部分机型 deselect 无效），
-        // 这里直接丢弃，保证界面上真的不显示
-        if (this.curSub < 0) {
+        // 这里直接丢弃，保证界面上真的不显示。
+        // 判据只能用用户开关 subOn，**不能**用 curSub：见 subOn 的注释。
+        if (!this.subOn) {
           this.subText = '';
           return;
+        }
+        // 引擎真的在推字幕 → 即便轨道表里没报字幕轨，也要让「字幕」按钮出现
+        if (!this.subSeen) {
+          this.subSeen = true;
         }
         // 整条只有标记没有文字（`{\an8}` 独占一行之类），当作空档处理
         if (t.length === 0) {
@@ -847,6 +860,9 @@ struct Player {
       return;
     }
     this.subTracks = subs;
+    if (subs.length > 0) {
+      this.subSeen = true;
+    }
     this.audTracks = auds;
     this.curSub = -1;
     this.curAud = -1;
@@ -1009,9 +1025,9 @@ struct Player {
     return t.toUpperCase();
   }
 
-  /** 有字幕轨才画「字幕」按钮 */
+  /** 有字幕轨、或引擎推过字幕 → 画「字幕」按钮 */
   private hasSubs(): boolean {
-    return this.subTracks.length > 0;
+    return this.subTracks.length > 0 || this.subSeen;
   }
 
   /** 音轨要多于一条才值得画「音轨」按钮（单音轨没得选） */
@@ -1021,6 +1037,12 @@ struct Player {
 
   private toggleMenu(mode: string): void {
     if (mode === 'sub' && !this.hasSubs()) {
+      return;
+    }
+    if (mode === 'sub' && this.subTracks.length === 0) {
+      // 引擎在推字幕、但轨道表里没这条轨（0 sub），没得选轨：
+      // 按钮直接当开关用，不弹只有一行「关闭字幕」的空菜单
+      this.setSubOn(!this.subOn);
       return;
     }
     if (mode === 'aud' && !this.hasAuds()) {
@@ -1047,6 +1069,23 @@ struct Player {
   }
 
   /**
+   * 字幕总开关。关 = 丢掉引擎推来的字幕，不去动引擎的轨道状态
+   * （deselectTrack 在字幕轨上会同步抛错、把进程打崩，这条路径不能碰）。
+   */
+  private setSubOn(on: boolean): void {
+    this.subOn = on;
+    if (!on) {
+      this.subText = '';
+      if (this.subTimer >= 0) {
+        clearTimeout(this.subTimer);
+        this.subTimer = -1;
+      }
+    }
+    this.showTip(on ? '字幕已开启' : '字幕已关闭');
+    this.scheduleHide();
+  }
+
+  /**
    * 菜单里点了一行。idx = -1 只对字幕有意义，表示「关闭字幕」。
    *
    * 关字幕不依赖引擎的 deselectTrack：部分机型对内置字幕轨不支持取消，
@@ -1067,14 +1106,7 @@ struct Player {
       // 恢复推送（画面从此永远没有字幕），而且不支持的轨道上 deselectTrack 是
       // 同步抛错、会直接把播放页打崩。
       // 文本轨解码开销可以忽略，字幕照常推过来、这里丢弃就行，开关都是即时的。
-      this.curSub = -1;
-      this.subText = '';
-      if (this.subTimer >= 0) {
-        clearTimeout(this.subTimer);
-        this.subTimer = -1;
-      }
-      this.showTip('字幕已关闭');
-      this.scheduleHide();
+      this.setSubOn(false);
       return;
     }
     let pr: Promise<void> | null = null;
@@ -1092,6 +1124,7 @@ struct Player {
     pr.then(() => {
       if (isSub) {
         this.curSub = idx;
+        this.subOn = true;
         this.subText = '';
         this.showTip('字幕：' + label);
       } else {
@@ -1333,6 +1366,8 @@ struct Player {
     this.audTracks = [];
     this.curSub = -1;
     this.curAud = -1;
+    // 新实例是否还有字幕要重新观察；用户开/关的意愿（subOn）保留
+    this.subSeen = false;
     this.menuOn = false;
     this.menuMode = '';
     this.menuHover = '';
@@ -2410,10 +2445,14 @@ struct Player {
   }
 
   private menuCheck(isSub: boolean, idx: number): string {
-    const cur: number = isSub ? this.curSub : this.curAud;
+    // 「关闭字幕」那一行的勾看用户开关，轨道行的勾只在开着时才成立
     if (isSub && idx < 0) {
-      return cur < 0 ? '✓' : '';
+      return this.subOn ? '' : '✓';
     }
+    if (isSub && !this.subOn) {
+      return '';
+    }
+    const cur: number = isSub ? this.curSub : this.curAud;
     return cur === idx ? '✓' : '';
   }
 
