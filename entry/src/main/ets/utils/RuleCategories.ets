@@ -149,35 +149,6 @@ const SEVEN_CATS: RuleCategory[] = [
   seven('番剧·Netflix', '1---Netflix-----')
 ];
 
-/** DM84（动漫巴士 dm84.tv）的列表页结构：li > div.item > a.cover.lazy + a.title + span.desc */
-const DM84_LIST: string = '//li/div[contains(@class,"item")]';
-const DM84_NAME: string = '//a[contains(@class,"title")]';
-const DM84_HREF: string = '//a[contains(@class,"title")]';
-const DM84_PIC: string = '//a[contains(@class,"cover")]';
-
-function dm84(name: string, typeId: string): RuleCategory {
-  const c: RuleCategory = {
-    name: name,
-    // 站点会换域名（dm84.tv / dmbus.cc 都是它），所以只写路径，主机名用规则自己的 baseURL。
-    // 第 1 页没有页码段（/list-1.html），第 N 页是 /list-1-N.html，
-    // 靠 browseCategory 对第 1 页去掉「-.html」里的那个连字符
-    url: '/list-' + typeId + '-@page.html',
-    list: DM84_LIST,
-    nameX: DM84_NAME,
-    href: DM84_HREF,
-    pic: DM84_PIC
-  };
-  return c;
-}
-
-/** DM84 主分类，id 取自首页导航的 /list-{id}.html */
-const DM84_CATS: RuleCategory[] = [
-  dm84('国漫', '1'),
-  dm84('日漫', '2'),
-  dm84('欧美动漫', '3'),
-  dm84('电影', '4')
-];
-
 /**
  * giriGiriLove（ani.girigirilove.com）没有可抓的分类页——站点是 React SPA，
  * 但它的 JSON 接口自报题材表（`api.php/Vod/get_class`），列表接口也认 `vod_class`。
@@ -214,9 +185,6 @@ function presetsFor(baseURL: string): RuleCategory[] {
   }
   if (low.indexOf('girigirilove') >= 0) {
     return GIRI_CATS;
-  }
-  if (low.indexOf('dm84') >= 0 || low.indexOf('dmbus') >= 0) {
-    return DM84_CATS;
   }
   if (low.indexOf('moonci') >= 0 || low.indexOf('aafun') >= 0) {
     return AAFUN_CATS;
