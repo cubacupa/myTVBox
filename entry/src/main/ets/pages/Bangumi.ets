@@ -351,19 +351,29 @@ struct Bangumi {
 
   // ---------- 日历 → 跨番剧站搜片 ----------
 
-  /** 搜索顺序：当前番剧站第一，其余站按列表顺序跟上 */
+  /**
+   * 搜索顺序：当前番剧站第一；其余站里先快后慢。
+   * 网页（XPath）规则站搜一次要跑隐藏 WebView、好几秒，排在最后，
+   * 免得「其实第 2 个站就有」的情况也要先等它 10 秒。
+   */
   private searchOrder(): SiteCfg[] {
     const out: SiteCfg[] = [];
     const cur: SiteCfg | null = this.siteNow();
     if (cur !== null) {
       out.push(cur);
     }
+    const slow: SiteCfg[] = [];
     for (const s of this.bgm) {
-      if (cur === null || s.key !== cur.key) {
+      if (cur !== null && s.key === cur.key) {
+        continue;
+      }
+      if (SiteApi.isWebRule(s)) {
+        slow.push(s);
+      } else {
         out.push(s);
       }
     }
-    return out;
+    return out.concat(slow);
   }
 
   /**
