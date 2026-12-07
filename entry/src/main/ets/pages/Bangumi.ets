@@ -529,6 +529,10 @@ struct Bangumi {
   /**
    * 视图标签：和直播页「收藏｜全部频道」完全一致（文字 + 选中下划线）。
    * 标签挪进顶栏，把原来那一整行 tabBar 省下来给海报墙。
+   *
+   * 垂直居中要按下划线**以外**的内容算：文字占 30、下划线占 2，若直接
+   * 顶对齐会整体高 8px（顶栏 56 高，这一格 46）。给容器加同样的 2px
+   * 顶部内边距，32 的内容在 44 的区域里居中，文字中心正好落在 23。
    */
   @Builder
   viewTab(label: string, mode: number, key: string, onTap: () => void) {
@@ -547,7 +551,8 @@ struct Bangumi {
         .backgroundColor('#FF8A3D')
     }
     .height(46)
-    .padding({ left: 14, right: 14 })
+    .justifyContent(FlexAlign.Center)
+    .padding({ left: 14, right: 14, top: 2 })
     .borderRadius(8)
     .focusable(true)
     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
@@ -578,12 +583,6 @@ struct Bangumi {
         .fontSize(30)
         .fontWeight(FontWeight.Bold)
         .fontColor('#FFFFFF')
-      Text('BANGUMI')
-        .fontSize(11)
-        .fontColor('#FFB37A')
-        .padding({ left: 9, right: 9, top: 3, bottom: 3 })
-        .borderRadius(7)
-        .backgroundColor('#1FFF8A3D')
 
       Row({ space: 4 }) {
         this.viewTab('日历追番', 0, 'view-cal', () => {

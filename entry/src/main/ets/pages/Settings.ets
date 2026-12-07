@@ -31,6 +31,10 @@ const C_ACCENT: string = '#FF8A3D';
 const C_SUB: string = '#8E8E9A';
 const C_DIM: string = '#6E6E7A';
 
+/** 按钮统一尺寸：全页按钮都按「体检」这一档（细长条），高度与圆角一起统一 */
+const BTN_H: number = 34;
+const BTN_R: number = 9;
+
 /**
  * 设置页：点播源与直播源分开载入。
  *
@@ -774,12 +778,12 @@ struct Settings {
         .fontSize(13)
         .fontColor('#C9C9D4')
       Text(this.isOpen(which) ? '▴' : '▾')
-        .fontSize(10)
-        .fontColor('#6E6E7A')
+        .fontSize(15)
+        .fontColor('#C9C9D4')
     }
-    .height(46)
-    .padding({ left: 16, right: 16 })
-    .borderRadius(12)
+    .height(BTN_H)
+    .padding({ left: 14, right: 14 })
+    .borderRadius(BTN_R)
     .backgroundColor('#22232C')
     .border({ width: 1, color: '#33343F' })
     .focusable(true)
@@ -1003,16 +1007,16 @@ struct Settings {
                   this.foldBtn('vod')
                   Blank()
                   Button(this.busy === 'vod' ? '载入中…' : '载入')
-                    .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
-                    .borderRadius(12)
+                    .height(BTN_H).fontSize(13).fontColor('#150A04').backgroundColor('#FF8A3D')
+                    .borderRadius(BTN_R)
                     .onClick(() => { this.loadVod(); })
                   Button('清空')
-                    .height(46).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
-                    .borderRadius(12).margin({ left: 10 })
+                    .height(BTN_H).fontSize(13).fontColor('#B9B9C4').backgroundColor('#232530')
+                    .borderRadius(BTN_R).margin({ left: 10 })
                     .onClick(() => { this.clearVodInput(); })
                   Button('手机推送')
-                    .height(46).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
-                    .borderRadius(12).margin({ left: 10 })
+                    .height(BTN_H).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
+                    .borderRadius(BTN_R).margin({ left: 10 })
                     .onClick(() => { this.openPush('vod'); })
                 }
                 .width('100%')
@@ -1122,7 +1126,8 @@ struct Settings {
                       .layoutWeight(1)
                       .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                     Button(this.scanning ? '扫描中…' : '扫描全部')
-                      .height(36).fontSize(14)
+                      .height(BTN_H).fontSize(13)
+                      .borderRadius(BTN_R)
                       .backgroundColor(this.scanning ? '#232530' : '#FF8A3D')
                       .fontColor(this.scanning ? '#FFFFFF' : '#150A04')
                       .onClick(() => { this.scanAll(); })
@@ -1202,10 +1207,10 @@ struct Settings {
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Blank()
                     Button(this.probeBusy ? '体检中…' : '体检')
-                      .height(34).fontSize(12)
+                      .height(BTN_H).fontSize(12)
                       .fontColor(this.probeBusy ? '#8E8E9A' : '#150A04')
                       .backgroundColor(this.probeBusy ? '#232530' : '#FF8A3D')
-                      .borderRadius(9)
+                      .borderRadius(BTN_R)
                       .onClick(() => { this.probeSources(); })
                   }
                   .width('100%')
@@ -1214,8 +1219,8 @@ struct Settings {
 
                   if (this.removedBuiltinCount > 0) {
                     Button('恢复内置站（已移除 ' + this.removedBuiltinCount + ' 个）')
-                      .height(34).fontSize(12).fontColor('#FFB37A')
-                      .backgroundColor('#2A2118').borderRadius(9)
+                      .height(BTN_H).fontSize(12).fontColor('#FFB37A')
+                      .backgroundColor('#2A2118').borderRadius(BTN_R)
                       .width('100%').margin({ bottom: 8 })
                       .onClick(() => { this.restoreBuiltins(); })
                   }
@@ -1322,16 +1327,16 @@ struct Settings {
                   this.foldBtn('bgm')
                   Blank()
                   Button(this.ruleBusy ? '载入中…' : '载入')
-                    .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
-                    .borderRadius(12)
+                    .height(BTN_H).fontSize(13).fontColor('#150A04').backgroundColor('#FF8A3D')
+                    .borderRadius(BTN_R)
                     .onClick(() => { this.loadRule(); })
                   Button('清空')
-                    .height(46).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
-                    .borderRadius(12).margin({ left: 10 })
+                    .height(BTN_H).fontSize(13).fontColor('#B9B9C4').backgroundColor('#232530')
+                    .borderRadius(BTN_R).margin({ left: 10 })
                     .onClick(() => { this.ruleText = ''; })
                   Button('手机推送')
-                    .height(46).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
-                    .borderRadius(12).margin({ left: 10 })
+                    .height(BTN_H).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
+                    .borderRadius(BTN_R).margin({ left: 10 })
                     .onClick(() => { this.openPush('rule'); })
                 }
                 .width('100%')
@@ -1405,22 +1410,22 @@ struct Settings {
                 Row() {
                   if (this.liveOwn) {
                     Button('跟随点播源')
-                      .height(46).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
-                      .borderRadius(12)
+                      .height(BTN_H).fontSize(13).fontColor('#B9B9C4').backgroundColor('#232530')
+                      .borderRadius(BTN_R)
                       .onClick(() => { this.backToVodLive(); })
                   }
                   Blank()
                   Button(this.busy === 'live' ? '载入中…' : '载入')
-                    .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
-                    .borderRadius(12)
+                    .height(BTN_H).fontSize(13).fontColor('#150A04').backgroundColor('#FF8A3D')
+                    .borderRadius(BTN_R)
                     .onClick(() => { this.loadLiveSrc(); })
                   Button('清空')
-                    .height(46).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
-                    .borderRadius(12).margin({ left: 10 })
+                    .height(BTN_H).fontSize(13).fontColor('#B9B9C4').backgroundColor('#232530')
+                    .borderRadius(BTN_R).margin({ left: 10 })
                     .onClick(() => { this.clearLiveInput(); })
                   Button('手机推送')
-                    .height(46).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
-                    .borderRadius(12).margin({ left: 10 })
+                    .height(BTN_H).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
+                    .borderRadius(BTN_R).margin({ left: 10 })
                     .onClick(() => { this.openPush('live'); })
                 }
                 .width('100%')
@@ -1501,15 +1506,15 @@ struct Settings {
                       .onChange((v: string) => { this.pinText = v; })
                     // 清除是低频且破坏性的操作，做成输入框旁边的小按钮，不抢主操作
                     Button('清除')
-                      .height(44).fontSize(13).fontColor('#B9B9C4')
-                      .backgroundColor('#232530').borderRadius(12)
+                      .height(BTN_H).fontSize(13).fontColor('#B9B9C4')
+                      .backgroundColor('#232530').borderRadius(BTN_R)
                       .onClick(() => { this.askClearPin(); })
                   }
                   .width('100%')
 
                   Button(this.pinHas ? '修改' : '设置')
-                    .width('100%').height(42).fontSize(14).fontColor('#150A04')
-                    .backgroundColor('#FF8A3D').borderRadius(12)
+                    .width('100%').height(BTN_H).fontSize(13).fontColor('#150A04')
+                    .backgroundColor('#FF8A3D').borderRadius(BTN_R)
                     .margin({ top: 10 })
                     .onClick(() => { this.savePin(); })
 
@@ -1557,8 +1562,8 @@ struct Settings {
                     .margin({ top: 5 })
                   Blank()
                   Button('账号登录')
-                    .width('100%').height(42).fontSize(14).fontColor('#150A04')
-                    .backgroundColor('#FF8A3D').borderRadius(12)
+                    .width('100%').height(BTN_H).fontSize(13).fontColor('#150A04')
+                    .backgroundColor('#FF8A3D').borderRadius(BTN_R)
                     .margin({ top: 10 })
                     .onClick(() => {
                       router.pushUrl({ url: 'pages/NetDiskLogin' }).catch(() => {});
