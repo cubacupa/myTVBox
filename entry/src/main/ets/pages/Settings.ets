@@ -68,6 +68,8 @@ struct Settings {
   /** 点播源 / 番剧源下方的列表默认收起：这两处列表最长，一进来就占满整栏 */
   @State vodListOpen: boolean = false;
   @State bgmListOpen: boolean = false;
+  /** 资源站列表同样默认收起：它跟点播源是同一份配置，一屏放不下三份长列表 */
+  @State siteListOpen: boolean = false;
   @State dropped: number = 0;
   /** 被过滤的 spider 站与原因（点「已过滤」看） */
   @State droppedRows: SiteDrop[] = [];
@@ -763,7 +765,7 @@ struct Settings {
 
   /**
    * 列表收起 / 展开。文案在 builder 里读 this，参数按值传递不会跟着刷新。
-   * which = 'vod' | 'bgm'，两份列表各自独立。
+   * which = 'vod' | 'bgm' | 'site'，三份列表各自独立。
    */
   @Builder
   foldBtn(which: string) {
@@ -785,6 +787,8 @@ struct Settings {
     .onClick(() => {
       if (which === 'vod') {
         this.vodListOpen = !this.vodListOpen;
+      } else if (which === 'site') {
+        this.siteListOpen = !this.siteListOpen;
       } else {
         this.bgmListOpen = !this.bgmListOpen;
       }
@@ -792,7 +796,16 @@ struct Settings {
   }
 
   private isOpen(which: string): boolean {
-    return which === 'vod' ? this.vodListOpen : this.bgmListOpen;
+    if (which === 'vod') {
+      return this.vodListOpen;
+    }
+    return which === 'site' ? this.siteListOpen : this.bgmListOpen;
+  }
+
+  /** 资源站标题里的括号内容：接口名 + 站数 */
+  private siteTitle(): string {
+    const name: string = this.configName.length > 0 ? this.configName : '未载入';
+    return name + ' · ' + this.sites.length + ' 站';
   }
 
   /** 页面顶栏：标题 + 数据胶囊，右侧留给状态提示 */
@@ -1151,6 +1164,133 @@ struct Settings {
               .border({ width: 1, color: C_LINE })
               .alignItems(HorizontalAlign.Start)
 
+              // ---------- 资源站：从当前点播配置里挑一个当站点 ----------
+              // 和点播源是同一份配置，所以紧跟在它下面。默认收起，标题里直接给
+              // 「接口名 · n 站」，一眼能看出载入的是哪份、有几个站可用。
+              Column() {
+                Row() {
+                  Row({ space: 9 }) {
+                    Row()
+                      .width(3)
+                      .height(13)
+                      .borderRadius(2)
+                      .backgroundColor(C_ACCENT)
+                    Text('资源站（' + this.siteTitle() + '）')
+                      .fontSize(13.5)
+                      .fontColor('#C9C9D4')
+                      .fontWeight(FontWeight.Medium)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .layoutWeight(1)
+                  .alignItems(VerticalAlign.Center)
+
+                  this.foldBtn('site')
+                }
+                .width('100%')
+                .margin({ top: 8, bottom: this.siteListOpen ? 4 : 8 })
+                .alignItems(VerticalAlign.Center)
+
+                if (this.siteListOpen) {
+                  // 展开后才有这一行：左边说这列是干什么的，右边体检。
+                  // 体检范围含地址簿 + 站点 + 直播源 + 仓库，不裹在 sites.length>0 里。
+                  Row() {
+                    Text('选一个作为当前点播站点')
+                      .fontSize(12.5)
+                      .fontColor('#7E7E8A')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Blank()
+                    Button(this.probeBusy ? '体检中…' : '体检')
+                      .height(34).fontSize(12)
+                      .fontColor(this.probeBusy ? '#8E8E9A' : '#150A04')
+                      .backgroundColor(this.probeBusy ? '#232530' : '#FF8A3D')
+                      .borderRadius(9)
+                      .onClick(() => { this.probeSources(); })
+                  }
+                  .width('100%')
+                  .margin({ bottom: 12 })
+                  .alignItems(VerticalAlign.Center)
+
+                  if (this.removedBuiltinCount > 0) {
+                    Button('恢复内置站（已移除 ' + this.removedBuiltinCount + ' 个）')
+                      .height(34).fontSize(12).fontColor('#FFB37A')
+                      .backgroundColor('#2A2118').borderRadius(9)
+                      .width('100%').margin({ bottom: 8 })
+                      .onClick(() => { this.restoreBuiltins(); })
+                  }
+
+                  if (this.sites.length > 0) {
+                    ForEach(this.sites, (s: SiteCfg) => {
+                      Row() {
+                        // 切换和删除做成平级点击区：ArkTS 的 ClickEvent 没有
+                        // stopPropagation，嵌套的话点删除会连带触发整行的切换
+                        Row() {
+                          Text(s.name).fontSize(15)
+                            .fontColor(s.key === this.curKey ? '#FF8A3D' : '#E4E4EC')
+                            .layoutWeight(1).maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : ('type ' + s.type))
+                            .fontSize(12)
+                            .fontColor(SourceProbe.rank(s.api) === 0 ? '#7FD88A' : '#FF9A9A')
+                            .margin({ right: 8 })
+                          Text(s.key === this.curKey ? '当前' : '切换')
+                            .fontSize(12)
+                            .fontColor(s.key === this.curKey ? '#FF8A3D' : '#7FD88A')
+                        }
+                        .layoutWeight(1)
+                        .focusable(true)
+                        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                        .onClick(() => { this.useSite(s); })
+
+                        // Default 自己的站才谈得上「删除」（删的是内置/自己收录的）；
+                        // 载入别人的接口时这些站跟着接口走，删了下次载入还会回来，改成「收录」收进 Default
+                        if (this.isDefaultCfg) {
+                          Text('删除')
+                            .fontSize(12).fontColor('#FF9A9A')
+                            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                            .backgroundColor('#2A1719').borderRadius(9)
+                            .margin({ left: 8 })
+                            .focusable(true)
+                            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                            .onClick(() => { this.delMySite(s); })
+                        } else if (this.isCollected(s.api ?? '')) {
+                          Text('已收录')
+                            .fontSize(12).fontColor('#6E6E7A')
+                            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                            .backgroundColor('#1C1D25').borderRadius(9)
+                            .margin({ left: 8 })
+                        } else {
+                          Text('收录')
+                            .fontSize(12).fontColor('#FFB077')
+                            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                            .backgroundColor('#2A1B0C').borderRadius(9)
+                            .margin({ left: 8 })
+                            .focusable(true)
+                            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                            .onClick(() => { this.collectSite(s); })
+                        }
+                      }
+                      .width('100%')
+                      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+                      .backgroundColor(s.key === this.curKey ? '#241A0D' : '#14151C')
+                      .borderRadius(12)
+                      .margin({ bottom: 8 })
+                    }, (s: SiteCfg, idx: number) => idx + '|' + s.key)
+                  } else {
+                    Text('这份配置里没有可用的采集站，换一个接口，'
+                      + '或到「直播源」单独挂一份能用的直播地址。')
+                      .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
+                  }
+                }
+              }
+              .width('100%')
+              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+              .backgroundColor(C_CARD)
+              .borderRadius(20)
+              .border({ width: 1, color: C_LINE })
+              .alignItems(HorizontalAlign.Start)
+
               // ---------- 番剧源：输入框一张卡，番剧站列表直接接在下面 ----------
               // 番剧走独立链路：规则站按番剧建条目，没有苹果CMS 的分类树，
               // 混在资源站里会多出只有「最新更新」一类的站，点播也没法用。
@@ -1247,7 +1387,7 @@ struct Settings {
           .align(Alignment.TopStart)
           .scrollBar(BarState.Off)
 
-          // ---------- 右栏：直播 / 豆瓣 / 资源站 ----------
+          // ---------- 右栏：直播源 / 家长锁 + 账号 ----------
           Scroll() {
             Column({ space: 14 }) {
               // ---------- 直播源 ----------
@@ -1359,18 +1499,19 @@ struct Settings {
                       .inputFilter('[0-9]')
                       .maxLength(4)
                       .onChange((v: string) => { this.pinText = v; })
-                    Button('保存')
-                      .height(44).fontSize(14).fontColor('#150A04')
-                      .backgroundColor('#FF8A3D').borderRadius(12)
-                      .onClick(() => { this.savePin(); })
+                    // 清除是低频且破坏性的操作，做成输入框旁边的小按钮，不抢主操作
+                    Button('清除')
+                      .height(44).fontSize(13).fontColor('#B9B9C4')
+                      .backgroundColor('#232530').borderRadius(12)
+                      .onClick(() => { this.askClearPin(); })
                   }
                   .width('100%')
 
-                  Button('清除 PIN')
-                    .width('100%').height(42).fontSize(13).fontColor('#B9B9C4')
-                    .backgroundColor('#232530').borderRadius(12)
+                  Button(this.pinHas ? '修改' : '设置')
+                    .width('100%').height(42).fontSize(14).fontColor('#150A04')
+                    .backgroundColor('#FF8A3D').borderRadius(12)
                     .margin({ top: 10 })
-                    .onClick(() => { this.askClearPin(); })
+                    .onClick(() => { this.savePin(); })
 
                 }
                 .layoutWeight(1)
@@ -1398,9 +1539,6 @@ struct Settings {
                         .fontWeight(FontWeight.Medium)
                     }
                     Blank()
-                    Text(this.doubanHas ? '豆瓣已登录' : '豆瓣未登录')
-                      .fontSize(12.5)
-                      .fontColor(this.doubanHas ? '#7FD88A' : '#7E7E8A')
                   }
                   .width('100%')
                   .margin({ top: 12, bottom: 14 })
@@ -1410,6 +1548,13 @@ struct Settings {
                     .fontColor(this.ndCount > 0 ? '#7FD88A' : C_DIM)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  // 豆瓣账号跟网盘账号是同一类信息，两行并排看不出主次，折成两行罗列
+                  Text(this.doubanHas ? '豆瓣已登录' : '豆瓣未登录')
+                    .fontSize(13)
+                    .fontColor(this.doubanHas ? '#7FD88A' : C_DIM)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 5 })
                   Blank()
                   Button('账号登录')
                     .width('100%').height(42).fontSize(14).fontColor('#150A04')
@@ -1428,117 +1573,6 @@ struct Settings {
                 .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
-
-              // ---------- 资源站（只列可用） ----------
-              Column() {
-                // 标题 + 体检按钮同一行，按钮居右。
-                // 体检范围含地址簿 + 站点 + 直播源 + 仓库，不裹在 sites.length>0 里。
-                Row() {
-                  Row({ space: 9 }) {
-                    Row()
-                      .width(3)
-                      .height(13)
-                      .borderRadius(2)
-                      .backgroundColor(C_ACCENT)
-                    Text('资源站（选一个作为当前点播站点）')
-                      .fontSize(13.5)
-                      .fontColor('#C9C9D4')
-                      .fontWeight(FontWeight.Medium)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  .layoutWeight(1)
-                  .alignItems(VerticalAlign.Center)
-
-                  Button(this.probeBusy ? '体检中…' : '体检')
-                    .height(34).fontSize(12)
-                    .fontColor(this.probeBusy ? '#8E8E9A' : '#150A04')
-                    .backgroundColor(this.probeBusy ? '#232530' : '#FF8A3D')
-                    .borderRadius(9)
-                    .onClick(() => { this.probeSources(); })
-                }
-                .width('100%')
-                .margin({ top: 12, bottom: 14 })
-                .alignItems(VerticalAlign.Center)
-
-                if (this.removedBuiltinCount > 0) {
-                  Button('恢复内置站（已移除 ' + this.removedBuiltinCount + ' 个）')
-                    .height(34).fontSize(12).fontColor('#FFB37A')
-                    .backgroundColor('#2A2118').borderRadius(9)
-                    .width('100%').margin({ bottom: 8 })
-                    .onClick(() => { this.restoreBuiltins(); })
-                }
-
-                if (this.sites.length > 0) {
-                  ForEach(this.sites, (s: SiteCfg) => {
-                    Row() {
-                      // 切换和删除做成平级点击区：ArkTS 的 ClickEvent 没有
-                      // stopPropagation，嵌套的话点删除会连带触发整行的切换
-                      Row() {
-                        Text(s.name).fontSize(15)
-                          .fontColor(s.key === this.curKey ? '#FF8A3D' : '#E4E4EC')
-                          .layoutWeight(1).maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : ('type ' + s.type))
-                          .fontSize(12)
-                          .fontColor(SourceProbe.rank(s.api) === 0 ? '#7FD88A' : '#FF9A9A')
-                          .margin({ right: 8 })
-                        Text(s.key === this.curKey ? '当前' : '切换')
-                          .fontSize(12)
-                          .fontColor(s.key === this.curKey ? '#FF8A3D' : '#7FD88A')
-                      }
-                      .layoutWeight(1)
-                      .focusable(true)
-                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                      .onClick(() => { this.useSite(s); })
-
-                      // Default 自己的站才谈得上「删除」（删的是内置/自己收录的）；
-                      // 载入别人的接口时这些站跟着接口走，删了下次载入还会回来，改成「收录」收进 Default
-                      if (this.isDefaultCfg) {
-                        Text('删除')
-                          .fontSize(12).fontColor('#FF9A9A')
-                          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                          .backgroundColor('#2A1719').borderRadius(9)
-                          .margin({ left: 8 })
-                          .focusable(true)
-                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                          .onClick(() => { this.delMySite(s); })
-                      } else if (this.isCollected(s.api ?? '')) {
-                        Text('已收录')
-                          .fontSize(12).fontColor('#6E6E7A')
-                          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                          .backgroundColor('#1C1D25').borderRadius(9)
-                          .margin({ left: 8 })
-                      } else {
-                        Text('收录')
-                          .fontSize(12).fontColor('#FFB077')
-                          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                          .backgroundColor('#2A1B0C').borderRadius(9)
-                          .margin({ left: 8 })
-                          .focusable(true)
-                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                          .onClick(() => { this.collectSite(s); })
-                      }
-                    }
-                    .width('100%')
-                    .padding({ left: 16, right: 16, top: 13, bottom: 13 })
-                    .backgroundColor(s.key === this.curKey ? '#241A0D' : '#14151C')
-                    .borderRadius(12)
-                    .margin({ bottom: 8 })
-                  }, (s: SiteCfg, idx: number) => idx + '|' + s.key)
-                } else {
-                  Text('这份配置里没有可用的采集站，换一个接口，'
-                    + '或到「直播源」单独挂一份能用的直播地址。')
-                    .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
-                }
-
-              }
-              .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
-              .backgroundColor(C_CARD)
-              .borderRadius(20)
-              .border({ width: 1, color: C_LINE })
-              .alignItems(HorizontalAlign.Start)
             }
             .width('100%')
             .padding({ left: 8, right: 36, top: 14, bottom: 34 })
