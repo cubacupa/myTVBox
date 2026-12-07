@@ -1166,7 +1166,7 @@ struct Settings {
                   this.foldBtn('site')
                 }
                 .width('100%')
-                .margin({ top: 8, bottom: this.siteListOpen ? 4 : 8 })
+                .margin({ top: 8, bottom: this.siteListOpen ? 4 : 0 })
                 .alignItems(VerticalAlign.Center)
 
                 if (this.siteListOpen) {
@@ -1263,7 +1263,8 @@ struct Settings {
                 }
               }
               .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+              // 收起时整张卡只剩一行标题：底部留 14 和顶部 (6+8) 对称，否则下沿凭空多一截空
+              .padding({ left: 20, right: 20, top: 6, bottom: this.siteListOpen ? 18 : 14 })
               .backgroundColor(C_CARD)
               .borderRadius(20)
               .border({ width: 1, color: C_LINE })
