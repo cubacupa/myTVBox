@@ -18,8 +18,9 @@ import { PRESS_OPACITY } from '../utils/UiFx';
  * 两个入口（顶栏标签切换，和直播页「收藏｜全部频道」同一套写法），
  * 共用同一份「番剧站」选择：
  *   1 日历追番 —— Bangumi 每日放送表。日历是全网统一的一份，和站点无关；
- *      站点只负责「按番剧名把片子找出来」。点海报就在**当前番剧站**里搜，
- *      搜不到就提示换站，不往采集站兜底。右上角「刷新」重取放送表。
+ *      站点只负责「按番剧名把片子找出来」。点海报先搜当前番剧站，没找到
+ *      就按顺序换下一个站，第一个命中的站直接进详情页，全部落空才停。
+ *      不往采集站兜底。右上角「刷新」重取放送表。
  *   2 番剧库 —— 当前番剧站的海报墙（浏览用），右上角「搜索」跳到搜索页，
  *      搜索页在番剧站之间聚合。只有 type=9 规则站出现在这里。
  *
@@ -65,6 +66,10 @@ struct Bangumi {
   @State err: string = '';
   /** 正在搜片的番剧名，空表示不在搜 */
   @State busyName: string = '';
+  /** 跨站搜索的进度提示（第几个站 / 站名），显示在寻片遮罩上 */
+  @State busyTip: string = '';
+  /** 本轮跨站搜索里出现过「只有别的季」的站 */
+  private pickSeasonMiss: boolean = false;
   /** 底部一次性提示（搜不到 / 没片源） */
   @State note: string = '';
   @State srcName: string = '';
@@ -344,51 +349,105 @@ struct Bangumi {
     }).catch(() => {});
   }
 
-  // ---------- 日历 → 当前番剧站搜索 ----------
+  // ---------- 日历 → 跨番剧站搜片 ----------
+
+  /** 搜索顺序：当前番剧站第一，其余站按列表顺序跟上 */
+  private searchOrder(): SiteCfg[] {
+    const out: SiteCfg[] = [];
+    const cur: SiteCfg | null = this.siteNow();
+    if (cur !== null) {
+      out.push(cur);
+    }
+    for (const s of this.bgm) {
+      if (cur === null || s.key !== cur.key) {
+        out.push(s);
+      }
+    }
+    return out;
+  }
 
   /**
-   * 点日历海报：只在当前番剧站里搜。
+   * 在一个站里按降级链搜一次，命中就返回条目。
+   * 番剧名经常是一整句（「你好，我是受心上人所托来做恋爱药的魔女。」），
+   * 站点按整串搜必然 0 结果，逐级降级：主名 → 前 6 字 → 全名。
+   */
+  private async findOn(site: SiteCfg, it: BgmItem): Promise<VodItem | null> {
+    for (const q of this.queries(it)) {
+      const t0: number = Date.now();
+      const r: VodListResult = await SiteApi.search(site, q, 1);
+      const ms: number = Date.now() - t0;
+      // 打分一律拿 Bangumi 的全名：搜索词可能只是「你好」这种 2 字主名，
+      // 用它打分会把一堆不相干的片子都算前缀命中
+      const hit: VodItem | null = r.items.length === 0 ? null : this.bestMatch(r.items, it.name);
+      hilog.info(0x0000, 'TVBOX_BGM', 'search site=%{public}s q=%{public}s ret=%{public}d hit=%{public}s ms=%{public}d',
+        site.name, q, r.items.length, hit === null ? 'none' : hit.vod_name, ms);
+      if (hit === null) {
+        continue;
+      }
+      if (!this.seasonOk(it.name, hit.vod_name)) {
+        this.pickSeasonMiss = true;
+        continue;
+      }
+      return hit;
+    }
+    return null;
+  }
+
+  /**
+   * 点日历海报：按 searchOrder 逐个番剧站找，找到第一个就进详情页。
    *
    * 番剧的正确归属是番剧站——那里按番剧建条目，集数、季数都对得上；
-   * 综合采集站经常只上第一季。这条链路刻意不去采集站兜底：
-   * 搜不到就明确提示换站，而不是悄悄拿一个不相干的采集结果填进来。
+   * 综合采集站经常只上第一季，所以这里只在番剧站之间找，不去采集站兜底。
+   * 命中站会顺手切成的当前番剧站，下次点同一部、以及「番剧库」都对得上。
    */
   private async pick(it: BgmItem): Promise<void> {
     if (this.busyName.length > 0) {
       return;
     }
-    const site: SiteCfg | null = this.siteNow();
-    if (site === null) {
+    if (this.bgm.length === 0) {
       this.noteOf('还没选番剧站，去设置里加一份带规则站的接口');
       return;
     }
+    const order: SiteCfg[] = this.searchOrder();
     this.busyName = it.name;
+    this.busyTip = '';
     this.note = '';
-    hilog.info(0x0000, 'TVBOX_BGM', 'pick id=%{public}d name=%{public}s site=%{public}s',
-      it.id, it.name, site.name);
+    this.pickSeasonMiss = false;
+    let idx: number = 0;
+    let bad: number = 0;
+    hilog.info(0x0000, 'TVBOX_BGM', 'pick id=%{public}d name=%{public}s sites=%{public}d',
+      it.id, it.name, order.length);
     try {
-      // 番剧名经常是一整句（「你好，我是受心上人所托来做恋爱药的魔女。」），
-      // 站点按整串搜必然 0 结果，逐级降级：主名 → 前 6 字 → 全名，命中就停。
-      let seasonMiss: boolean = false;
-      for (const q of this.queries(it)) {
-        const t0: number = Date.now();
-        const r: VodListResult = await SiteApi.search(site, q, 1);
-        const ms: number = Date.now() - t0;
-        // 打分一律拿 Bangumi 的全名：搜索词可能只是「你好」这种 2 字主名，
-        // 用它打分会把一堆不相干的片子都算前缀命中
-        const hit: VodItem | null = r.items.length === 0 ? null : this.bestMatch(r.items, it.name);
-        hilog.info(0x0000, 'TVBOX_BGM', 'search site=%{public}s q=%{public}s ret=%{public}d hit=%{public}s ms=%{public}d',
-          site.name, q, r.items.length, hit === null ? 'none' : hit.vod_name, ms);
-        if (hit === null) {
+      for (const site of order) {
+        idx++;
+        this.busyTip = '找片 ' + idx.toString() + '/' + order.length.toString()
+          + ' · ' + site.name;
+        let hit: VodItem | null = null;
+        try {
+          hit = await this.findOn(site, it);
+        } catch (e) {
+          bad++;
+          hilog.error(0x0000, 'TVBOX_BGM', 'search failed site=%{public}s: %{public}s',
+            site.name, (e as Error).message);
           continue;
         }
-        if (!this.seasonOk(it.name, hit.vod_name)) {
-          seasonMiss = true;
+        if (hit === null) {
           continue;
         }
         const id: string = hit.vod_id === undefined ? '' : hit.vod_id.toString();
         const pic: string = (hit.vod_pic === undefined ? '' : hit.vod_pic).length > 0
           ? (hit.vod_pic as string) : it.cover;
+        if (site.key !== this.bgmKey) {
+          try {
+            await this.switchBgm(site);
+          } catch (e) {
+            // 写盘失败不影响这次跳转，下次点同一部再找一遍
+            hilog.error(0x0000, 'TVBOX_BGM', 'switch bgm failed: %{public}s',
+              (e as Error).message);
+          }
+        }
+        hilog.info(0x0000, 'TVBOX_BGM', 'pick hit site=%{public}s vod=%{public}s',
+          site.name, hit.vod_name);
         router.pushUrl({
           url: 'pages/Detail',
           params: {
@@ -402,14 +461,17 @@ struct Bangumi {
         }).catch(() => {});
         return;
       }
-      this.noteOf(seasonMiss
-        ? '「' + site.name + '」只有别的季，换个番剧站再试'
-        : '「' + site.name + '」里没找到《' + it.name + '》，换个番剧站再试');
-    } catch (e) {
-      this.noteOf('搜索失败，换个番剧站再试');
-      hilog.error(0x0000, 'TVBOX_BGM', 'pick failed: %{public}s', (e as Error).message);
+      let msg: string = this.pickSeasonMiss
+        ? '找遍 ' + order.length.toString() + ' 个番剧站，只有别的季'
+        : '找遍 ' + order.length.toString() + ' 个番剧站，没有《' + it.name + '》';
+      if (bad > 0) {
+        msg = msg + '（' + bad.toString() + ' 个站搜索失败）';
+      }
+      this.noteOf(msg);
+      hilog.info(0x0000, 'TVBOX_BGM', 'pick miss tried=%{public}d bad=%{public}d', idx, bad);
     } finally {
       this.busyName = '';
+      this.busyTip = '';
     }
   }
 
@@ -766,10 +828,13 @@ struct Bangumi {
             .margin({ left: 8, bottom: 8 })
         }
         if (this.busyName === it.name) {
-          Column() {
-            Text('找片…')
-              .fontSize(12)
+          Column({ space: 4 }) {
+            Text(this.busyTip.length > 0 ? this.busyTip : '找片…')
+              .fontSize(11.5)
               .fontColor('#FFFFFF')
+              .maxLines(2)
+              .textAlign(TextAlign.Center)
+              .padding({ left: 8, right: 8 })
           }
           .width('100%')
           .height(CARD_H)
