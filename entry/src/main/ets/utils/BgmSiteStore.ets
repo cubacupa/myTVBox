@@ -2,7 +2,6 @@ import { common } from '@kit.AbilityKit';
 import { FileStore } from './FileStore';
 import { AppState } from './AppState';
 import { SiteCfg } from '../model/TvBoxModels';
-import { MySitesStore } from './MySitesStore';
 
 /**
  * 番剧站池：type=9 的 Kazumi 规则站单独存一份，不跟着点播配置走。
@@ -17,17 +16,20 @@ import { MySitesStore } from './MySitesStore';
  * 池子不会因为换配置而清空，只有用户主动删文件才消失。
  */
 const F_BGM: string = 'tvbox_bgm_sites.json';
+/** 被删掉的番剧站 id：池子凭「载入就吸收」维护，不记墓碑的话删了下次载入又回来 */
+const F_GONE: string = 'tvbox_bgm_gone.json';
 
 export class BgmSiteStore {
   private static ctx: common.Context | null = null;
 
-  /** 启动时读盘，灌进 AppState.bgmPool */
+  /** 启动时读盘，灌进 AppState.bgmPool / bgmGone */
   static init(ctx: common.Context): void {
     BgmSiteStore.ctx = ctx;
     AppState.bgmPool = BgmSiteStore.read(ctx);
+    AppState.bgmGone = BgmSiteStore.readGone(ctx);
   }
 
-  /** 把一组站点里的 type=9 收进池子（同一条规则原地换新） */
+  /** 把一组站点里的 type=9 收进池子（同一条规则原地换新；删过的不收） */
   static absorb(sites: SiteCfg[]): void {
     if (sites === null || sites === undefined || sites.length === 0) {
       return;
@@ -39,6 +41,9 @@ export class BgmSiteStore {
       }
       const id: string = BgmSiteStore.idOf(s);
       if (id.length === 0) {
+        continue;
+      }
+      if (AppState.bgmGone.indexOf(id) >= 0) {
         continue;
       }
       let hit: number = -1;
@@ -61,18 +66,47 @@ export class BgmSiteStore {
     }
   }
 
-  /** 手动载入单个规则站（设置页「载入」按钮） */
+  /** 手动载入单个规则站（设置页「载入」按钮）：明确要它，顺手销掉墓碑 */
   static add(site: SiteCfg): void {
+    const id: string = BgmSiteStore.idOf(site);
+    const at: number = AppState.bgmGone.indexOf(id);
+    if (at >= 0) {
+      AppState.bgmGone.splice(at, 1);
+      BgmSiteStore.persist();
+    }
     BgmSiteStore.absorb([site]);
+  }
+
+  /** 删除：从池子里摘掉，并记住这个 id 别再被配置吸回来 */
+  static remove(site: SiteCfg): void {
+    const id: string = BgmSiteStore.idOf(site);
+    for (let i = AppState.bgmPool.length - 1; i >= 0; i--) {
+      if (BgmSiteStore.idOf(AppState.bgmPool[i]) === id) {
+        AppState.bgmPool.splice(i, 1);
+      }
+    }
+    if (id.length > 0 && AppState.bgmGone.indexOf(id) < 0) {
+      AppState.bgmGone.push(id);
+    }
+    BgmSiteStore.persist();
+  }
+
+  /** 恢复全部被删过的站：清墓碑，当前配置里的会随下一次载入回到池子 */
+  static restoreAll(): void {
+    if (AppState.bgmGone.length === 0) {
+      return;
+    }
+    AppState.bgmGone = [];
+    BgmSiteStore.persist();
+  }
+
+  static goneCount(): number {
+    return AppState.bgmGone.length;
   }
 
   /** 池子里的站点身份：api 归一化，没有 api 时退回 key */
   static idOf(s: SiteCfg): string {
-    const api: string = MySitesStore.normApi(s.api ?? '');
-    if (api.length > 0) {
-      return api;
-    }
-    return (s.key ?? '').trim();
+    return AppState.bgmIdOf(s);
   }
 
   static has(id: string): boolean {
@@ -92,6 +126,20 @@ export class BgmSiteStore {
       return;
     }
     FileStore.writeText(BgmSiteStore.ctx, F_BGM, JSON.stringify(AppState.bgmPool));
+    FileStore.writeText(BgmSiteStore.ctx, F_GONE, JSON.stringify(AppState.bgmGone));
+  }
+
+  private static readGone(ctx: common.Context): string[] {
+    const txt: string = FileStore.readText(ctx, F_GONE);
+    if (!txt) {
+      return [];
+    }
+    try {
+      const arr = JSON.parse(txt) as string[];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
   }
 
   private static read(ctx: common.Context): SiteCfg[] {

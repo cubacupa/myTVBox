@@ -37,6 +37,12 @@ export class AppState {
    * 设成直播源，都会让番剧站凭空消失。两条链路各管各的。
    */
   static bgmPool: SiteCfg[] = [];
+  /**
+   * 被用户删掉的番剧站 id（BgmSiteStore.idOf 的结果）。
+   * 池子是按「载入配置就吸收」维护的，光从池里删一次，下次载入同一份配置又会长回来；
+   * 记一份墓碑，absorb 和下面 bgmSites() 的兜底都跳过它们，删才是真删。
+   */
+  static bgmGone: string[] = [];
   static loaded: boolean = false;
   static err: string = '';
 
@@ -91,13 +97,35 @@ export class AppState {
       return out;
     }
     // 池子还空着（老版本升级上来第一次启动，盘上还没这个文件）→
-    // 先用当前配置里的规则站兜一次，applyText 会顺手把它们吸进池子
+    // 先用当前配置里的规则站兜一次，applyText 会顺手把它们吸进池子。
+    // 被用户删过的（墓碑里有）不能再从这里冒出来。
     for (const s of AppState.usableSites()) {
-      if (s.type === 9) {
+      if (s.type === 9 && !AppState.isBgmGone(s)) {
         out.push(s);
       }
     }
     return out;
+  }
+
+  /**
+   * 番剧站的身份：api 归一化，没有 api 时退回 key。
+   * BgmSiteStore.idOf 与此一致——墓碑是按这个 id 记的，两边算法必须相同。
+   */
+  static bgmIdOf(s: SiteCfg): string {
+    let api: string = (s.api ?? '').trim().toLowerCase();
+    while (api.length > 0 && api.charAt(api.length - 1) === '/') {
+      api = api.substring(0, api.length - 1);
+    }
+    if (api.length > 0) {
+      return api;
+    }
+    return (s.key ?? '').trim();
+  }
+
+  /** 这个番剧站是不是被用户删过 */
+  static isBgmGone(s: SiteCfg): boolean {
+    const id: string = AppState.bgmIdOf(s);
+    return id.length > 0 && AppState.bgmGone.indexOf(id) >= 0;
   }
 
   /** 被过滤掉的站点数（type 3/4 或 api 指向脚本），设置页用来给个交代 */
@@ -165,7 +193,7 @@ export class AppState {
 
   static findSite(key: string): SiteCfg | null {
     for (const s of AppState.cfg.sites) {
-      if (s.key === key) {
+      if (s.key === key && !(s.type === 9 && AppState.isBgmGone(s))) {
         return s;
       }
     }

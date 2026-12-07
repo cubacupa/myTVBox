@@ -69,6 +69,8 @@ struct Settings {
   /** 番剧站：只有 type=9 的 Kazumi 规则站，和资源站分开列 */
   @State bgmSites: SiteCfg[] = [];
   @State bgmKey: string = '';
+  /** 被删掉的番剧站个数：有的话列表尾巴给「恢复已删除」 */
+  @State bgmGoneN: number = 0;
   /** 点播源 / 番剧源下方的列表默认收起：这两处列表最长，一进来就占满整栏 */
   @State vodListOpen: boolean = false;
   @State bgmListOpen: boolean = false;
@@ -177,6 +179,7 @@ struct Settings {
     this.liveAutoName = AppState.liveName;
     this.sites = AppState.vodSites();
     this.bgmSites = AppState.bgmSites();
+    this.bgmGoneN = BgmSiteStore.goneCount();
     this.bgmKey = AppState.bgmSite === null ? '' : AppState.bgmSite.key;
     this.dropped = AppState.droppedSites();
     this.droppedRows = AppState.droppedGuardList();
@@ -577,8 +580,37 @@ struct Settings {
     this.say('番剧站已切到「' + s.name + '」');
   }
 
-  private delMySite(s: SiteCfg): void {
+  /**
+   * 删掉一个番剧站。
+   * 池子是「载入配置就吸收」维护的，所以光从池里摘不够——同时记一条墓碑，
+   * 以后载入同一份配置也不会把它吸回来。改主意了点列表下面的「恢复已删除」。
+   */
+  private delBgmSite(s: SiteCfg): void {
     const ctx = getContext(this) as common.Context;
+    const wasCur: boolean = s.key === this.bgmKey;
+    BgmSiteStore.remove(s);
+    // 删的正好是当前站 → 落到剩下的第一个（池空则清空 bgmSite），并写盘
+    if (wasCur) {
+      ConfigStore.dropBgmSite(ctx);
+    }
+    this.sync();
+    this.say('已删除番剧站「' + s.name + '」'
+      + (wasCur && this.bgmSites.length > 0 ? '，当前站落到「' + this.bgmSites[0].name + '」' : ''));
+  }
+
+  private restoreBgmSites(): void {
+    const n: number = this.bgmGoneN;
+    const before: number = this.bgmSites.length;
+    BgmSiteStore.restoreAll();
+    // 墓碑一清，当场把当前配置里的规则站吸回来，不用再让用户载入一次
+    BgmSiteStore.absorb(AppState.cfg.sites);
+    this.sync();
+    const back: number = this.bgmSites.length - before;
+    this.say('已取消删除 ' + n.toString() + ' 个'
+      + (back > 0 ? '，' + back.toString() + ' 个回到列表' : '，重新载入那份配置后会回来'));
+  }
+
+  private delMySite(s: SiteCfg): void {    const ctx = getContext(this) as common.Context;
     this.say(MySitesStore.removeSite(ctx, s));
     // Default 是静态拼出来的，写盘后要重新解析一次，资源站列表才会少一行；
     // applyText 会按 key 重新绑定当前站，删掉的正好是当前站时自动落到剩下的第一个
@@ -786,6 +818,18 @@ struct Settings {
         this.bgmListOpen = !this.bgmListOpen;
       }
     })
+  }
+
+  /** 番剧站列表尾巴的「恢复已删除」：被删过的站记在墓碑里，这里是唯一出口 */
+  @Builder
+  bgmRestore() {
+    Button('恢复已删除的 ' + this.bgmGoneN.toString() + ' 个')
+      .height(BTN_H).fontSize(12).fontColor('#FFB37A')
+      .backgroundColor('#2A2118').borderRadius(BTN_R)
+      .width('100%')
+      .focusable(true)
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+      .onClick(() => { this.restoreBgmSites(); })
   }
 
   private isOpen(which: string): boolean {
@@ -1339,31 +1383,52 @@ struct Settings {
 
                   ForEach(this.bgmSites, (s: SiteCfg) => {
                     Row() {
-                      Text(s.name).fontSize(15)
-                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#E4E4EC')
-                        .layoutWeight(1).maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : '规则站')
-                        .fontSize(12)
-                        .fontColor('#8E8E9A')
-                        .margin({ right: 8 })
-                      Text(s.key === this.bgmKey ? '当前' : '切换')
-                        .fontSize(12)
-                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#7FD88A')
+                      // 切换和删除做成平级点击区：ArkTS 的 ClickEvent 没有 stopPropagation，
+                      // 嵌套的话点删除会连带把站点切过去
+                      Row() {
+                        Text(s.name).fontSize(15)
+                          .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#E4E4EC')
+                          .layoutWeight(1).maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : '规则站')
+                          .fontSize(12)
+                          .fontColor('#8E8E9A')
+                          .margin({ right: 8 })
+                        Text(s.key === this.bgmKey ? '当前' : '切换')
+                          .fontSize(12)
+                          .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#7FD88A')
+                      }
+                      .layoutWeight(1)
+                      .focusable(true)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                      .onClick(() => { this.useBgmSite(s); })
+
+                      Text('删除')
+                        .fontSize(12).fontColor('#FF9A9A')
+                        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                        .backgroundColor('#2A1719').borderRadius(9)
+                        .margin({ left: 8 })
+                        .focusable(true)
+                        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                        .onClick(() => { this.delBgmSite(s); })
                     }
                     .width('100%')
                     .padding({ left: 16, right: 16, top: 13, bottom: 13 })
                     .backgroundColor(s.key === this.bgmKey ? '#241A0D' : '#14151C')
                     .borderRadius(12)
                     .margin({ bottom: 8 })
-                    .focusable(true)
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                    .onClick(() => { this.useBgmSite(s); })
                   }, (s: SiteCfg, idx: number) => 'bgm' + idx + '|' + s.key)
+
+                  if (this.bgmGoneN > 0) {
+                    this.bgmRestore()
+                  }
                 } else {
                   Text('这份配置里没有番剧站（type 9 规则站）。'
                     + '番剧页只能在这类站里搜片，换一份带规则站的接口才会出现。')
                     .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
+                  if (this.bgmGoneN > 0) {
+                    this.bgmRestore()
+                  }
                 }
                 }
               }

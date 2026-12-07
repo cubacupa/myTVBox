@@ -512,6 +512,14 @@ export class ConfigStore {
     ConfigStore.writeSettings(ctx, vod, AppState.repoName);
   }
 
+  /** 删掉当前番剧站之后重定：回落池里剩下的第一个，池空就置空，并写盘 */
+  static dropBgmSite(ctx: common.Context): void {
+    const list: SiteCfg[] = AppState.bgmSites();
+    AppState.bgmSite = list.length > 0 ? list[0] : null;
+    const vod: string = AppState.currentSite === null ? '' : AppState.currentSite.key;
+    ConfigStore.writeSettings(ctx, vod, AppState.repoName);
+  }
+
   /** 番剧站回落：按 key 找，找不到用第一个 */
   static pickBgmSite(key: string): void {
     const list = AppState.bgmSites();
