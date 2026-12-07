@@ -2,6 +2,7 @@
   "src": [
     "pages/Home",
     "pages/Index",
+    "pages/Bangumi",
     "pages/Live",
     "pages/Radio",
     "pages/My",

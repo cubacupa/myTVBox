@@ -4,8 +4,9 @@ import { PRESS_OPACITY } from '../utils/UiFx';
 /**
  * 侧边导航（88px 极窄玻璃栏）。
  *
- * active：0 首页 / 1 点播 / 2 直播 / 3 电台 / 4 收藏 / 5 记录 / 6 设置 / 7 关于
- * （渲染顺序是 首页/点播/收藏/记录/直播/电台，编号保持上面这套不动）
+ * active：0 首页 / 1 点播 / 2 直播 / 3 电台 / 4 收藏 / 5 记录 / 6 设置 / 7 关于 / 8 番剧
+ * （渲染顺序是 首页/点播/番剧/收藏/记录/直播/电台，编号保持上面这套不动，
+ *   番剧排最后加进来是为了不动各页已经传进来的 active 值）
  *
  * 前六项是「去哪听/看」，设置和关于是配置类的东西，用 Blank 压到栏底，
  * 八项平铺会把 720 的高度吃满，分成两组后一眼就能分出主次。
@@ -77,6 +78,8 @@ export struct SideNav {
       url = 'pages/History';
     } else if (i === 6) {
       url = 'pages/Settings';
+    } else if (i === 8) {
+      url = 'pages/Bangumi';
     } else {
       url = 'pages/About';
     }
@@ -105,6 +108,9 @@ export struct SideNav {
     if (i === 6) {
       return '设置';
     }
+    if (i === 8) {
+      return '番剧';
+    }
     return '关于';
   }
 
@@ -131,6 +137,10 @@ export struct SideNav {
     }
     if (i === 6) {
       return $r('sys.symbol.gearshape_fill');
+    }
+    if (i === 8) {
+      // 周历：系统符号里的日历
+      return $r('sys.symbol.calendar_fill');
     }
     return $r('sys.symbol.info_circle_fill');
   }
@@ -221,12 +231,13 @@ export struct SideNav {
       .height(74)
 
       // 项间距 10：投影半径缩到 14 之后，这个间距刚好让每一项的晕各自独立、互不压边
-      // 显示顺序：首页 / 点播 / 收藏 / 记录 / 直播 / 电台
+      // 显示顺序：首页 / 点播 / 番剧 / 收藏 / 记录 / 直播 / 电台
       // 编号仍按 active 的约定走（2 直播、3 电台、4 收藏、5 记录），只调渲染顺序，
       // 这样各页传进来的 active 值不用跟着改。
       Column({ space: 8 }) {
         this.item(0)
         this.item(1)
+        this.item(8)
         this.item(4)
         this.item(5)
         this.item(2)

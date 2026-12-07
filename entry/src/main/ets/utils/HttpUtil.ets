@@ -158,6 +158,16 @@ export class HttpUtil {
     HttpUtil.save();
   }
 
+  /**
+   * 外部已知只能走 https 的域名（Cloudflare 上的一律 http→301），提前记下来。
+   * 不这么做的话每个 https 地址第一次都要先拿 http 试一遍，白等 15 秒超时。
+   */
+  static preferHttps(host: string): void {
+    if (!HttpUtil.needHttps(host)) {
+      HttpUtil.markHttps(host);
+    }
+  }
+
   private static needHttps(host: string): boolean {
     return host.length > 0 && HttpUtil.httpsOnly.indexOf(host) >= 0;
   }

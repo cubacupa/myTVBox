@@ -5,6 +5,12 @@ import { FileStore } from './FileStore';
  * 收藏 / 播放历史。
  * 都用应用私有目录下的 JSON 文件存，历史按时间倒序、同一影片去重、最多 100 条。
  */
+
+/** 条目来源：站点采集 / 豆瓣榜单 / Bangumi 周历 */
+export const PROVIDER_SITE: string = 'site';
+export const PROVIDER_DB: string = 'db';
+export const PROVIDER_BGM: string = 'bgm';
+
 export interface VodMark {
   siteKey: string;
   vodId: string;
@@ -17,6 +23,13 @@ export interface VodMark {
    * 可选：升级前的老记录没有这个字段，历史页会退回按片名兜底。
    */
   typeName?: string;
+  /**
+   * 条目来源，取值见上面的 PROVIDER_*。
+   * 可选：升级前的记录没有这个字段，读取时按 siteKey 前缀推断（@db / @bgm / 其它=site），
+   * 并在第一次读到老数据时补写回文件。站点 id 放在 siteKey/vodId 里没有变，
+   * 所以去重比较仍然只看这两个字段，不受 provider 影响。
+   */
+  provider?: string;
 }
 
 const F_FAV: string = 'tvbox_fav.json';
@@ -24,17 +37,54 @@ const F_HIS: string = 'tvbox_history.json';
 const HIS_MAX: number = 100;
 
 export class MarkStore {
+  /**
+   * 从 siteKey 推断来源。豆瓣榜单卡片是 '@db'，Bangumi 周历是 '@bgm'，
+   * 其余全是真实站点 key。
+   */
+  static providerOf(siteKey: string): string {
+    if (siteKey === '@db' || siteKey.startsWith('@db')) {
+      return PROVIDER_DB;
+    }
+    if (siteKey === '@bgm' || siteKey.startsWith('@bgm')) {
+      return PROVIDER_BGM;
+    }
+    return PROVIDER_SITE;
+  }
+
+  /** 补齐单条记录的 provider（原地改，返回是否动过） */
+  private static ensureProvider(m: VodMark): boolean {
+    if (m.provider !== undefined && m.provider.length > 0) {
+      return false;
+    }
+    m.provider = MarkStore.providerOf(m.siteKey);
+    return true;
+  }
+
   private static read(ctx: common.Context, name: string): VodMark[] {
     const text = FileStore.readText(ctx, name);
     if (!text) {
       return [];
     }
+    let list: VodMark[] = [];
     try {
-      const list = JSON.parse(text) as VodMark[];
-      return list ?? [];
+      list = JSON.parse(text) as VodMark[];
     } catch (e) {
       return [];
     }
+    if (list === null || list === undefined) {
+      return [];
+    }
+    // 老文件没有 provider：补在内存里，顺手回写一次，免得以后每读一次都要推
+    let dirty: boolean = false;
+    for (const m of list) {
+      if (MarkStore.ensureProvider(m)) {
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      MarkStore.write(ctx, name, list);
+    }
+    return list;
   }
 
   private static write(ctx: common.Context, name: string, list: VodMark[]): void {
@@ -57,6 +107,7 @@ export class MarkStore {
 
   // 返回切换后的状态：true = 已收藏
   static toggleFav(ctx: common.Context, mark: VodMark): boolean {
+    MarkStore.ensureProvider(mark);
     const list = MarkStore.read(ctx, F_FAV);
     const out: VodMark[] = [];
     let removed = false;
@@ -95,6 +146,7 @@ export class MarkStore {
   }
 
   static addHistory(ctx: common.Context, mark: VodMark): void {
+    MarkStore.ensureProvider(mark);
     const list = MarkStore.read(ctx, F_HIS);
     const out: VodMark[] = [mark];
     for (const m of list) {

@@ -56,7 +56,8 @@ export class SiteApi {
    * 这类规则只有「按关键词搜索」和「按 source 取详情」，没有苹果CMS 的分类/list 接口。
    * 造一个虚拟分类「全部番剧」：getList 用空关键词调搜索接口，等于浏览全库。
    */
-  private static isKazumi(site: SiteCfg): boolean {
+  /** 是不是 Kazumi 规则站（type=9）：番剧页靠它把动漫站挑出来 */
+  static isKazumi(site: SiteCfg): boolean {
     return site.type === 9;
   }
 
