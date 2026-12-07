@@ -147,17 +147,6 @@ export class HttpUtil {
     HttpUtil.save();
   }
 
-  /** 忘掉「只能用 https」这条记忆（http 又能用了，或记忆过期） */
-  private static unmarkHttps(host: string): void {
-    const i: number = HttpUtil.httpsOnly.indexOf(host);
-    if (i < 0) {
-      return;
-    }
-    HttpUtil.httpsOnly.splice(i, 1);
-    HttpUtil.httpsTs.splice(i, 1);
-    HttpUtil.save();
-  }
-
   /**
    * 外部已知只能走 https 的域名（Cloudflare 上的一律 http→301），提前记下来。
    * 不这么做的话每个 https 地址第一次都要先拿 http 试一遍，白等 15 秒超时。

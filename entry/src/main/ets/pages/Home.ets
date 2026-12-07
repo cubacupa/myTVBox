@@ -42,41 +42,8 @@ import { PRESS_OPACITY } from '../utils/UiFx';
  * 收藏 / 历史是本机全量记录，横向 List 直接铺完、可以一直滑到底，
  * 所以这两行不再放「查看全部」（原来截断 14 部时才需要那个入口）。
  */
-/** 随机推荐凑几部（这一行同时是主推位的候选池） */
-const HERO_MAX: number = 20;
 /** 加载骨架画几张空卡：和首屏能露出的张数差不多，多了也没人看见 */
 const SKELETON_SLOTS: number[] = [0, 1, 2, 3, 4];
-
-/** 「换一批」时抽几个分类：每个分类出一页，够凑 20 部又不至于等太久 */
-const PICK_CLS: number = 6;
-
-/**
- * 首页不抽的分类（名字里带这些字就跳过，父分类命中则整支子分类一起跳过）。
- * 实测暴风资源的分类：理论片(29)、福利(67) 是擦边；体育赛事(53) 及其足球/篮球/网球/斯诺克
- * 是直播录像，既没有豆瓣条目也抓不到剧照；电影解说(51)/预告片(52) 不是正片；
- * 短剧大全(58) 是一两分钟一集的竖屏短剧，放主推不合适。
- */
-const PICK_BAD: string[] = [
-  '解说', '预告', '花絮', '片花', '专题',
-  '体育', '赛事', '足球', '篮球', '网球', '斯诺克', '台球',
-  '理论', '伦理', '福利', '写真', '美女', '性感', '成人', '情色',
-  '短剧', '游戏', '资讯'
-];
-
-/**
- * 首页**只收这些一级分类**（名字里带任一词）。
- * 为什么不继续用黑名单：站点分类是活的，今天加个「综艺片」、明天加个「纪实频道」，
- * 黑名单永远追不上；白名单只认影视正片，其余（体育、综艺、游戏、资讯、直播录像）
- * 一律不进随机池，主推位不会突然冒出一段比赛录像或一期综艺。
- * 判的是**一级分类**：电影片的子类是「动作片/喜剧片」，名字里没有「电影」，
- * 所以白名单只在摊平前对一级分类生效。
- */
-const PICK_OK: string[] = ['电影', '剧', '动漫', '动画', '纪录'];
-
-/** 片名兜底：分类没写清但片子本身明显不是正片的，从随机池里剔掉 */
-const PICK_BAD_TITLE: string[] = [
-  '性感', '美臀', '写真', '无码', '巨乳', '情色', '成人', '自慰'
-];
 
 /** 一行的来源类型 */
 const K_FAV: string = 'fav';
@@ -123,8 +90,6 @@ struct Home {
   @State heroes: HeroItem[] = [];
   /** 正在换一批（按钮换成「换一批中…」，防止连点） */
   @State picking: boolean = false;
-  /** 站点分类列表，只用于随机抽片，不渲染 */
-  private allCls: VodClass[] = [];
   /** 家长锁 PIN（没设置就是空串）；只用来决定首页要不要遮住受限片子 */
   private pin: string = '';
   @State heroIdx: number = 0;
@@ -135,13 +100,6 @@ struct Home {
   @State skelPhase: number = 0;
   private skelTimer: number = -1;
   @State err: string = '';
-  @State siteName: string = '';
-  /** 当前源 key：下拉列表里高亮用 */
-  @State siteKey: string = '';
-  /** 源名下拉是否展开 */
-  @State showSrc: boolean = false;
-  /** 下拉里的候选站点。每次展开时现取一次，站点增删后能跟上，不用重启 */
-  @State srcSites: SiteCfg[] = [];
   @State needConfig: boolean = false;
   @State focusId: string = '';
   /** 灵犀遥控器是鼠标：hover 和 focus 都要能点亮 */
@@ -281,17 +239,9 @@ struct Home {
     }
     bootMark('config');
     const site = AppState.currentSite;
-    if (site === null) {
-      // 没配片源也照常出首页：推荐来自豆瓣，不依赖站点。
-      // 只是点详情时没有可搜的站点，所以顺手记一笔，让页面顶上给个去设置的引导。
-      this.needConfig = true;
-      this.siteName = '';
-      this.siteKey = '';
-    } else {
-      this.siteName = site.name;
-      this.siteKey = site.key;
-      this.needConfig = false;
-    }
+    // 没配片源也照常出首页：推荐来自豆瓣，不依赖站点。
+    // 只是点详情时没有可搜的站点，所以顺手记一笔，让页面顶上给个去设置的引导。
+    this.needConfig = site === null;
     await this.loadContent();
   }
 
@@ -357,25 +307,6 @@ struct Home {
     }
     const probe: VodItem = { vod_id: m.vodId, vod_name: m.name, vod_pic: m.pic };
     return RatingStore.label(probe);
-  }
-
-  private heroFromItem(it: VodItem, siteKey: string, badge: string): HeroItem {
-    const raw: string | number | undefined = it.vod_douban_id;
-    const did: string = raw === undefined || raw === null ? '' : raw.toString().trim();
-    return {
-      siteKey: it.site_key !== undefined && it.site_key.length > 0 ? it.site_key : siteKey,
-      vodId: it.vod_id.toString(),
-      name: it.vod_name,
-      pic: this.picOf(it),
-      remarks: it.vod_remarks === undefined ? '' : it.vod_remarks,
-      typeName: it.type_name === undefined ? '' : it.type_name,
-      year: it.vod_year === undefined ? '' : it.vod_year,
-      score: this.scoreOf(it),
-      doubanId: did === '0' ? '' : did,
-      badge: badge,
-      content: this.plotOf(it.vod_content),
-      area: it.vod_area === undefined ? '' : it.vod_area
-    };
   }
 
   /** 某个一级分类下的二级分类 */
@@ -466,51 +397,6 @@ struct Home {
   }
 
   /**
-   * 随机推荐 20 部：先把每个分类各自打乱，再「轮转抽取」——
-   * 第 1 轮每个分类各出 1 部，第 2 轮再各出 1 部……
-   * 不直接整体随机的原因：动作片一个分类就有 5000 多部，整体随机的话
-   * 20 个名额会被它吃光，其它分类一部都进不来。
-   */
-  private picksFromGroups(groups: VodItem[][], names: string[], siteKey: string): HeroItem[] {
-    const pools: VodItem[][] = [];
-    const titles: string[] = [];
-    for (let i = 0; i < groups.length; i++) {
-      const clean: VodItem[] = [];
-      for (const it of groups[i]) {
-        const tn: string = it.type_name === undefined ? '' : it.type_name;
-        if (PinStore.isRestricted(tn)) {
-          continue;
-        }
-        if (!this.hitBad(it.vod_name, PICK_BAD_TITLE)) {
-          clean.push(it);
-        }
-      }
-      if (clean.length > 0) {
-        pools.push(this.shuffled(clean));
-        titles.push(i < names.length ? names[i] : '');
-      }
-    }
-    const out: HeroItem[] = [];
-    if (pools.length === 0) {
-      return out;
-    }
-    let round: number = 0;
-    let more: boolean = true;
-    while (out.length < HERO_MAX && more) {
-      more = false;
-      for (let p = 0; p < pools.length && out.length < HERO_MAX; p++) {
-        if (round < pools[p].length) {
-          out.push(this.heroFromItem(pools[p][round], siteKey, titles[p]));
-          more = true;
-        }
-      }
-      round++;
-    }
-    return this.shuffledHeroes(out);
-  }
-
-
-  /**
    * 豆瓣条目 → 主推卡片。
    * siteKey 统一打 DB_KEY、vodId 留空：这一屏的主推和缩略图都还没有站点 id，
    * 等用户点「详情」时按片名去当前站点搜一次才落地。
@@ -594,131 +480,6 @@ struct Home {
     return r0.items;
   }
 
-  private hitBad(name: string, words: string[]): boolean {
-    for (const w of words) {
-      if (name.indexOf(w) >= 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** 自己命中黑名单，或者父分类命中（「重生民国」这种子类，光看名字看不出是短剧） */
-  private classBad(c: VodClass): boolean {
-    // 家长锁关键词（PinStore.WORDS）优先：点播页会把命中的分类锁掉，
-    // 首页随机推荐要是还抽它，主推位就等于把锁里的东西摆到最显眼处。
-    if (PinStore.isRestricted(c.type_name)) {
-      return true;
-    }
-    if (this.hitBad(c.type_name, PICK_BAD)) {
-      return true;
-    }
-    const pid: string = c.type_pid === undefined ? '' : c.type_pid.toString();
-    if (pid === '' || pid === '0') {
-      return false;
-    }
-    for (const p of this.allCls) {
-      if (p.type_id.toString() === pid) {
-        return PinStore.isRestricted(p.type_name) || this.hitBad(p.type_name, PICK_BAD);
-      }
-    }
-    return false;
-  }
-
-  /** 一级分类是不是影视正片分类（电影 / 剧 / 动漫 / 动画 / 纪录片） */
-  private classWanted(name: string): boolean {
-    return this.hitBad(name, PICK_OK);
-  }
-
-  /**
-   * 可选分类摊平：一级分类下有子分类时用子分类（一级本身只有个位数片子，
-   * 实测「电影片」14 部、「连续剧」7 部，而子类「动作片」5000 多部）。
-   *
-   * 两道门：先黑名单（体育/综艺/解说/短剧/擦边…，按父级连带），
-   * 再白名单（一级名里必须带 电影/剧/动漫/动画/纪录）。
-   * 白名单放前面会把「短剧大全」「电影解说」放进来，所以顺序不能反。
-   */
-  private pickCandidates(): VodClass[] {
-    const flat: VodClass[] = [];
-    for (const c of this.allCls) {
-      const pid: string = c.type_pid === undefined ? '' : c.type_pid.toString();
-      if (pid !== '' && pid !== '0') {
-        continue;   // 只看一级，子类跟着父类走
-      }
-      if (this.classBad(c) || !this.classWanted(c.type_name)) {
-        continue;
-      }
-      const kids: VodClass[] = this.childrenOf(this.allCls, c.type_id.toString());
-      if (kids.length > 0) {
-        for (const k of kids) {
-          if (!this.classBad(k)) {
-            flat.push(k);
-          }
-        }
-      } else {
-        flat.push(c);
-      }
-    }
-    // 兜底：换个站点可能没有「电影/剧/动漫」这种命名（比如叫「片库」「频道」），
-    // 白名单一个都不命中时退回「只过黑名单」的那批，而不是退回全部分类 ——
-    // 否则体育赛事、综艺、擦边又会从兜底口子漏回主推位。
-    let src: VodClass[] = flat;
-    if (src.length === 0) {
-      for (const c of this.allCls) {
-        const pid2: string = c.type_pid === undefined ? '' : c.type_pid.toString();
-        if (pid2 !== '' && pid2 !== '0') {
-          continue;
-        }
-        if (this.classBad(c)) {
-          continue;
-        }
-        const kids2: VodClass[] = this.childrenOf(this.allCls, c.type_id.toString());
-        if (kids2.length > 0) {
-          for (const k of kids2) {
-            if (!this.classBad(k)) {
-              src.push(k);
-            }
-          }
-        } else {
-          src.push(c);
-        }
-      }
-    }
-    if (src.length === 0) {
-      return src;
-    }
-    for (let i = src.length - 1; i > 0; i--) {
-      const j: number = Math.floor(Math.random() * (i + 1));
-      const t: VodClass = src[i];
-      src[i] = src[j];
-      src[j] = t;
-    }
-    const take: number = src.length < PICK_CLS ? src.length : PICK_CLS;
-    return src.slice(0, take);
-  }
-
-  private shuffled(src: VodItem[]): VodItem[] {
-    const a: VodItem[] = src.slice(0);
-    for (let i = a.length - 1; i > 0; i--) {
-      const j: number = Math.floor(Math.random() * (i + 1));
-      const t: VodItem = a[i];
-      a[i] = a[j];
-      a[j] = t;
-    }
-    return a;
-  }
-
-  private shuffledHeroes(src: HeroItem[]): HeroItem[] {
-    const a: HeroItem[] = src.slice(0);
-    for (let i = a.length - 1; i > 0; i--) {
-      const j: number = Math.floor(Math.random() * (i + 1));
-      const t: HeroItem = a[i];
-      a[i] = a[j];
-      a[j] = t;
-    }
-    return a;
-  }
-
   /** 简介原文带 HTML 与换行，压成一行纯文本 */
   private plain(s: string | undefined): string {
     if (s === undefined || s.length === 0) {
@@ -730,21 +491,6 @@ struct Home {
     t = t.replace(/[\r\n\t]+/g, ' ');
     t = t.replace(/\s{2,}/g, ' ');
     return t.trim();
-  }
-
-  /**
-   * 采集站的占位简介（「暂无简介，敬请期待」「剧情简介：」这种）不要占三行版面，
-   * 长度不到 20 字也当没有——那不是简介，只是一句占位话。
-   */
-  private plotOf(s: string | undefined): string {
-    const t: string = this.plain(s);
-    if (t.length < 20) {
-      return '';
-    }
-    if (t.indexOf('暂无简介') >= 0 || t.indexOf('暂无剧情') >= 0) {
-      return '';
-    }
-    return t;
   }
 
   private hero(): HeroItem | null {
@@ -958,44 +704,6 @@ struct Home {
   }
 
   // ---------------- 源名下拉 ----------------
-
-  /** 展开/收起：展开时现取一次可用站点，设置页增删过也能立刻反映 */
-  private toggleSrc(): void {
-    if (this.showSrc) {
-      this.showSrc = false;
-      return;
-    }
-    this.srcSites = AppState.usableSites();
-    this.showSrc = true;
-  }
-
-  /**
-   * 换源。和点播页的 switchSite 一个道理：先把界面切过去（关下拉、换名字、
-   * 清空旧站点的片单、进加载态），再落盘、再拉新数据 —— 点一下就是秒切，
-   * 不是先卡住再变。
-   */
-  private async switchSource(s: SiteCfg): Promise<void> {
-    if (s.key === this.siteKey && this.heroes.length > 0) {
-      this.showSrc = false;
-      return;
-    }
-    this.siteName = s.name;
-    this.siteKey = s.key;
-    this.showSrc = false;
-    this.heroes = [];
-    this.shelves = [];
-    this.backdrop = '';
-    this.heroIdx = 0;
-    this.allCls = [];
-    this.err = '';
-    this.rowSig = '';
-    this.loading = true;
-    // 主推位已清空：收藏态与横版剧照一起复位，别留着上一个站点的判断
-    this.syncHero();
-    const ctx = getContext(this) as common.Context;
-    await ConfigStore.setSite(ctx, s);
-    await this.loadContent();
-  }
 
   private goDetail(siteKey: string, vodId: string, name: string, pic: string,
     content: string = '', dbId: string = ''): void {

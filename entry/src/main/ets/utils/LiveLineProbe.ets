@@ -84,20 +84,6 @@ export class LiveLineProbe {
     await Promise.all(jobs);
   }
 
-  /** 用户手动重试时清掉失败缓存，让刚恢复的线路重新有机会 */
-  static clearBad(): void {
-    const dead: string[] = [];
-    for (const u of LiveLineProbe.cache.keys()) {
-      const e: LineProbeEntry | undefined = LiveLineProbe.cache.get(u);
-      if (e !== undefined && !e.ok) {
-        dead.push(u);
-      }
-    }
-    for (const u of dead) {
-      LiveLineProbe.cache.delete(u);
-    }
-  }
-
   private static check(url: string): Promise<boolean> {
     return new Promise<boolean>((resolve: (v: boolean) => void) => {
       let req: http.HttpRequest | null = null;

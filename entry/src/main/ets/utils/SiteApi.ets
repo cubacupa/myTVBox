@@ -53,16 +53,13 @@ export class SiteApi {
 
   /**
    * type=9：Kazumi 风格 API 规则站（ext 里放规则 JSON）。
-   * 这类规则只有「按关键词搜索」和「按 source 取详情」，没有苹果CMS 的分类/list 接口。
-   * 造一个虚拟分类「全部番剧」：getList 用空关键词调搜索接口，等于浏览全库。
+   * 这类规则只有「按关键词搜索」和「按 source 取详情」，没有苹果CMS 的分类/list 接口；
+   * 番剧库要浏览全库时，getList 用空关键词调搜索接口，等于按更新时间翻全库。
    */
   /** 是不是 Kazumi 规则站（type=9）：番剧页靠它把动漫站挑出来 */
   static isKazumi(site: SiteCfg): boolean {
     return site.type === 9;
   }
-
-  /** 虚拟分类的 type_id：仅用于让点播页有分类可选，真正请求时忽略 */
-  private static readonly KAZUMI_ALL_ID: string = '__kazumi_all__';
 
   private static ruleOf(site: SiteCfg) {
     return parseKazumiRule(site.ext ?? '');
@@ -93,10 +90,6 @@ export class SiteApi {
   static async getClasses(site: SiteCfg): Promise<VodClass[]> {
     if (GuardSite.isGuard(site)) {
       return await GuardApi.getClasses(site);
-    }
-    if (SiteApi.isKazumi(site)) {
-      const all: VodClass = { type_id: SiteApi.KAZUMI_ALL_ID, type_name: '最新更新' };
-      return [all];
     }
     const url = SiteApi.buildUrl(site.api, 'ac=list');
     const data = await HttpUtil.getJson<CmsResp>(url);

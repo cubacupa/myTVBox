@@ -58,8 +58,6 @@ const IMG_PROXY: string = 'https://wsrv.nl/?url=';
 /** 一周七天的中文短名，索引 0 对应周一 */
 const WEEK_CN: string[] = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
-export const BGM_SITE_KEY: string = '@bgm';
-
 export interface BgmItem {
   id: number;
   /** 显示名：有中文名优先用中文名 */

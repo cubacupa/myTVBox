@@ -704,33 +704,6 @@ struct Settings {
     }
   }
 
-  /** 按身份键在当前配置里找站点 */
-  private siteByIdentity(id: string): SiteCfg | null {
-    if (id.length === 0) {
-      return null;
-    }
-    for (const s of AppState.usableSites()) {
-      if (MySitesStore.siteId(s) === id) {
-        return s;
-      }
-    }
-    return null;
-  }
-
-  /** 按 api 在当前配置里找站点（含内置站），用于规则去重 */
-  private siteByApi(api: string): SiteCfg | null {
-    const key: string = MySitesStore.normApi(api);
-    if (key.length === 0) {
-      return null;
-    }
-    for (const s of AppState.usableSites()) {
-      if (MySitesStore.normApi(s.api ?? '') === key) {
-        return s;
-      }
-    }
-    return null;
-  }
-
   /** 操作反馈一律走 toast：短暂停留，不在页面上占一行常驻文字 */
   private say(text: string): void {
     const s: string = (text ?? '').trim();

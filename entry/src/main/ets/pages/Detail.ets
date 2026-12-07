@@ -4,7 +4,7 @@ import { AppState } from '../utils/AppState';
 import { SniffWeb } from '../components/SniffWeb';
 import { GateWebView } from '../components/GateWebView';
 import { SiteApi, SharePick } from '../utils/SiteApi';
-import { gateWeb, GateLink, GateResult } from '../utils/GateWeb';
+import { gateWeb, GateResult } from '../utils/GateWeb';
 import { GuardApi } from '../utils/GuardApi';
 import { GuardSite } from '../utils/GuardSite';
 import { MarkStore, VodMark } from '../utils/MarkStore';

@@ -95,16 +95,6 @@ export class LiveMarkStore {
     return true;
   }
 
-  /** 收藏里是否有属于该频道（任意一条线路）的记录 */
-  static favOf(ctx: common.Context, lineUrls: string[]): boolean {
-    for (const f of LiveMarkStore.favs(ctx)) {
-      if (LiveMarkStore.hit(f.url, '', lineUrls)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   private static hit(url: string, fallback: string, lineUrls: string[]): boolean {
     if (fallback.length > 0 && url === fallback) {
       return true;

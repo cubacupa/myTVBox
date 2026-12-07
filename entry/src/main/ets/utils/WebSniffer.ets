@@ -261,11 +261,6 @@ class WebSnifferImpl {
     return last !== null && this.isAttached(last) ? last : null;
   }
 
-  /** 是否正在嗅探：播放页据此显示「正在解析播放地址」 */
-  isBusy(): boolean {
-    return this.busy;
-  }
-
   /**
    * 打开网页并等它自己吐出播放列表。成功返回 m3u8/mp4 地址，失败返回空串。
    * 单次超时给 10s 左右：慢站要等混淆 JS 跑完，太快放弃等于没做。

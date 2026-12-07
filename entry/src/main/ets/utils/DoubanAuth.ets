@@ -87,10 +87,6 @@ export class DoubanAuth {
     return DoubanAuth.uid;
   }
 
-  static savedTime(): number {
-    return DoubanAuth.savedAt;
-  }
-
   /** 界面上别把完整 Cookie 露出来：只显示用户名 + dbcl2 尾号 */
   static summary(): string {
     if (!DoubanAuth.has()) {

@@ -1019,10 +1019,6 @@ struct Player {
     return this.audTracks.length > 1;
   }
 
-  private hasTracks(): boolean {
-    return this.hasSubs() || this.hasAuds();
-  }
-
   private toggleMenu(mode: string): void {
     if (mode === 'sub' && !this.hasSubs()) {
       return;

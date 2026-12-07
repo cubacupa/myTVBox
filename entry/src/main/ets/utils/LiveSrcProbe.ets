@@ -38,11 +38,6 @@ export class LiveSrcProbe {
     return LiveSrcProbe.last;
   }
 
-  /** 已探过且不可用的源有几个（用于页面提示「已隐藏 N 个空源」） */
-  static badCount(): number {
-    return LiveSrcProbe.bad.size;
-  }
-
   /**
    * 加载一份直播源。能解析出频道就返回分组，否则返回 null（并记入失败表）。
    * 不抛异常：调用方按 null 处理，避免一个死源把整页拖进错误态。

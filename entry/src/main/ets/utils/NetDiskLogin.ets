@@ -192,11 +192,6 @@ export class NetDiskLogin {
     return out.join('; ');
   }
 
-  static markLoggedIn(key: string): void {
-    NetDiskLogin.logged.set(key, true);
-    NetDiskLogin.save();
-  }
-
   /** 退出登录：凭证与标记位一起清掉 */
   static clear(key: string): void {
     NetDiskLogin.jars.delete(key);

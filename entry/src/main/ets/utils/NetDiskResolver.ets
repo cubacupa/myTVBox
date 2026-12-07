@@ -716,20 +716,6 @@ export class NetDiskResolver {
     }
   }
 
-  private static async listVideos(pageUrl: string, c: CloudCfg): Promise<string[]> {
-    const pwdId: string = NetDiskResolver.pwdId(pageUrl, c);
-    if (pwdId.length === 0) {
-      return [];
-    }
-    const files: CloudFile[] = await NetDiskResolver.openShare(pwdId, c, '');
-    const cleaned: CloudFile[] = NetDiskResolver.cleanVideos(files);
-    const names: string[] = [];
-    for (const f of cleaned) {
-      names.push(f.name);
-    }
-    return names;
-  }
-
   /**
    * 分享里常混着重复副本：`22 4K.mkv` / `22.mp4` / `22(1).mp4` 是同一集，
    * 统统一股脑列出来会出现「共 33 集」但正片只有 26 集，选集里还夹着

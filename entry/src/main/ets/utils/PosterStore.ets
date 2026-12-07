@@ -480,11 +480,6 @@ export class PosterStore {
     PosterStore.markNameYear(base, year);
   }
 
-  /** 有没有这个豆瓣 ID 的图（给 RatingStore 判断要不要重新查详情用） */
-  static hasId(id: string): boolean {
-    return PosterStore.files.get('d' + id) !== undefined;
-  }
-
   /**
    * 这个 ID 还值得为海报去查一次详情吗？
    * 图已落地、已确认查不到、正在下载、失败次数到顶，都返回 false，

@@ -42,13 +42,6 @@ export class AliQrGen {
   err: string = '';
 }
 
-/** 扫码拿到的凭据 */
-export class AliTokenInfo {
-  ok: boolean = false;
-  cookie: string = '';
-  err: string = '';
-}
-
 export class AliQrLogin {
   private static gen: number = 0;
 

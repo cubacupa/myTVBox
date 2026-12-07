@@ -113,11 +113,4 @@ export class PinStore {
     return (pin ?? '').length === 4 && !unlocked && PinStore.isRestricted(name);
   }
 
-  static words(): string {
-    let s: string = '';
-    for (const w of WORDS) {
-      s += (s.length > 0 ? ' / ' : '') + w;
-    }
-    return s;
-  }
 }
