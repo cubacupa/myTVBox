@@ -43,7 +43,8 @@ const C_DIM: string = '#6E6E7A';
  *   第一行 = 名称 30% + 地址 70%（按 layoutWeight 3:7 分）
  *   第二行 = 载入 / 清空 / 手机推送，占满整行并靠右对齐
  * 按钮不放第一行：半屏宽度下三个按钮会把地址输入框挤到几乎看不见。
- * 点播源卡片底部另有一行 Kazumi 规则：填规则名或规则链接，回车即载入。
+ * 点播源卡片下面是已保存接口（不单列标题），再下面一张卡是 Kazumi 规则：
+ * 填规则名或规则链接即载入，载入的番剧站列表直接接在该卡输入区下方。
  */
 @Entry
 @Component
@@ -948,7 +949,7 @@ struct Settings {
           // ---------- 左栏：点播 / 家长锁 / 接口 ----------
           Scroll() {
             Column({ space: 14 }) {
-              // ---------- 点播源 ----------
+              // ---------- 点播源：输入区 + 已保存接口 + 多仓仓库，同一张卡 ----------
               Column() {
                 this.section('点播源 · 影视 / 剧集（站点 + 解析）')
 
@@ -983,102 +984,10 @@ struct Settings {
                     .fontSize(12).fontColor('#FF9A9A').width('100%').margin({ top: 6 })
                 }
 
-                // ---------- Kazumi 规则：填规则名或链接，回车即载入 ----------
-                Divider().color('#1A1B22').margin({ top: 14, bottom: 12 })
-
-                Row() {
-                  TextInput({
-                    text: this.ruleText,
-                    placeholder: 'Kazumi 规则名或链接，如 giriGiriLove'
-                  })
-                    .layoutWeight(1)
-                    .height(46)
-                    .fontSize(14)
-                    .fontColor('#FFFFFF')
-                    .placeholderColor('#5C5C68')
-                    // 不显式给占位符字号，它会回落到系统默认 16fp，比正文粗大一截
-                    .placeholderFont({ size: 14, weight: FontWeight.Normal })
-                    .backgroundColor(C_INPUT)
-                    .borderRadius(12)
-                    .border({ width: 1, color: '#20212A' })
-                    .padding({ left: 14, right: 14 })
-                    .enterKeyType(EnterKeyType.Go)
-                    .onChange((v: string) => { this.ruleText = v; })
-                    .onSubmit(() => { this.loadRule(); })
-                }
-                .width('100%')
-
-                // 按钮同上：另起一行靠右，和「点播源」那块保持一致
-                Row() {
-                  Button(this.ruleBusy ? '载入中…' : '载入')
-                    .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
-                    .borderRadius(12)
-                    .onClick(() => { this.loadRule(); })
-                  Button('清空')
-                    .height(46).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
-                    .borderRadius(12).margin({ left: 10 })
-                    .onClick(() => { this.ruleText = ''; })
-                  Button('手机推送')
-                    .height(46).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
-                    .borderRadius(12).margin({ left: 10 })
-                    .onClick(() => { this.openPush('rule'); })
-                }
-                .width('100%')
-                .justifyContent(FlexAlign.End)
-                .margin({ top: 10 })
-              }
-              .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
-              .backgroundColor(C_CARD)
-              .borderRadius(20)
-              .border({ width: 1, color: C_LINE })
-
-              // ---------- 家长锁 4 位 PIN ----------
-              Column() {
-                this.section('家长锁 · 4 位 PIN')
-
-                Row() {
-                  TextInput({ text: this.pinText, placeholder: '4 位数字' })
-                    .width(190).height(44).fontSize(15)
-                    .fontColor('#FFFFFF').placeholderColor('#5C5C68')
-                    .placeholderFont({ size: 15, weight: FontWeight.Normal })
-                    .backgroundColor('#14151C').borderRadius(12)
-                    // 数字键盘 + 圆点掩码：PIN 不明文显示
-                    .type(InputType.NUMBER_PASSWORD)
-                    .showPasswordIcon(false)
-                    .enableAutoFill(false)
-                    .inputFilter('[0-9]')
-                    .maxLength(4)
-                    .onChange((v: string) => { this.pinText = v; })
-                  Button('设置 / 修改')
-                    .height(44).fontSize(14).fontColor('#150A04')
-                    .backgroundColor('#FF8A3D').borderRadius(12)
-                    .margin({ left: 12 })
-                    .onClick(() => { this.savePin(); })
-                  Button('清除 PIN')
-                    .height(44).fontSize(14).fontColor('#B9B9C4')
-                    .backgroundColor('#232530').borderRadius(12)
-                    .margin({ left: 12 })
-                    .onClick(() => { this.askClearPin(); })
-                  Text(this.pinHas ? '● 已设置' : '○ 未设置')
-                    .fontSize(14).fontColor(this.pinHas ? '#7FD88A' : '#7E7E8A')
-                    .margin({ left: 16 })
-                }
-                .width('100%')
-
-                if (this.pinMsg) {
-                  Text(this.pinMsg).fontSize(13).fontColor('#7FD88A').width('100%').margin({ top: 6 })
-                }
-              }
-              .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
-              .backgroundColor(C_CARD)
-              .borderRadius(20)
-              .border({ width: 1, color: C_LINE })
-              // ---------- 已保存的接口 + 多仓仓库 ----------
-              Column() {
+                // ---------- 已保存接口：不单独成卡，直接接在输入区下面 ----------
                 if (this.saved.length > 0) {
-                  this.section('已保存接口')
+                  Divider().color('#1A1B22').margin({ top: 16, bottom: 12 })
+
                   ForEach(this.saved, (a: SavedApi, idx: number) => {
                     // 名称 + 地址 + 按钮回到同一行：接口名一般不长，信息区让出宽度给按钮
                     Row() {
@@ -1206,6 +1115,133 @@ struct Settings {
                     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
                     .onClick(() => { this.useRepoUrl(r.name, r.url); })
                   }, (r: RepoScanResult, idx: number) => idx + '|' + r.url)
+                }
+              }
+              .width('100%')
+              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+              .backgroundColor(C_CARD)
+              .borderRadius(20)
+              .border({ width: 1, color: C_LINE })
+              .alignItems(HorizontalAlign.Start)
+
+              // ---------- Kazumi 规则站：输入框一张卡，番剧站列表直接接在下面 ----------
+              // 番剧走独立链路：规则站按番剧建条目，没有苹果CMS 的分类树，
+              // 混在资源站里会多出只有「最新更新」一类的站，点播也没法用。
+              Column() {
+                Row() {
+                  TextInput({
+                    text: this.ruleText,
+                    placeholder: 'Kazumi 规则名或链接，如 giriGiriLove'
+                  })
+                    .layoutWeight(1)
+                    .height(46)
+                    .fontSize(14)
+                    .fontColor('#FFFFFF')
+                    .placeholderColor('#5C5C68')
+                    // 不显式给占位符字号，它会回落到系统默认 16fp，比正文粗大一截
+                    .placeholderFont({ size: 14, weight: FontWeight.Normal })
+                    .backgroundColor(C_INPUT)
+                    .borderRadius(12)
+                    .border({ width: 1, color: '#20212A' })
+                    .padding({ left: 14, right: 14 })
+                    .enterKeyType(EnterKeyType.Go)
+                    .onChange((v: string) => { this.ruleText = v; })
+                    .onSubmit(() => { this.loadRule(); })
+                }
+                .width('100%')
+
+                Row() {
+                  Button(this.ruleBusy ? '载入中…' : '载入')
+                    .height(46).fontSize(14).fontColor('#150A04').backgroundColor('#FF8A3D')
+                    .borderRadius(12)
+                    .onClick(() => { this.loadRule(); })
+                  Button('清空')
+                    .height(46).fontSize(14).fontColor('#B9B9C4').backgroundColor('#232530')
+                    .borderRadius(12).margin({ left: 10 })
+                    .onClick(() => { this.ruleText = ''; })
+                  Button('手机推送')
+                    .height(46).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
+                    .borderRadius(12).margin({ left: 10 })
+                    .onClick(() => { this.openPush('rule'); })
+                }
+                .width('100%')
+                .justifyContent(FlexAlign.End)
+                .margin({ top: 10 })
+
+                if (this.bgmSites.length > 0) {
+                  Divider().color('#1A1B22').margin({ top: 16, bottom: 12 })
+
+                  ForEach(this.bgmSites, (s: SiteCfg) => {
+                    Row() {
+                      Text(s.name).fontSize(15)
+                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#E4E4EC')
+                        .layoutWeight(1).maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : '规则站')
+                        .fontSize(12)
+                        .fontColor('#8E8E9A')
+                        .margin({ right: 8 })
+                      Text(s.key === this.bgmKey ? '当前' : '切换')
+                        .fontSize(12)
+                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#7FD88A')
+                    }
+                    .width('100%')
+                    .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+                    .backgroundColor(s.key === this.bgmKey ? '#241A0D' : '#14151C')
+                    .borderRadius(12)
+                    .margin({ bottom: 8 })
+                    .focusable(true)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                    .onClick(() => { this.useBgmSite(s); })
+                  }, (s: SiteCfg, idx: number) => 'bgm' + idx + '|' + s.key)
+                } else {
+                  Text('这份配置里没有番剧站（type 9 规则站）。'
+                    + '番剧页只能在这类站里搜片，换一份带规则站的接口才会出现。')
+                    .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
+                }
+              }
+              .width('100%')
+              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+              .backgroundColor(C_CARD)
+              .borderRadius(20)
+              .border({ width: 1, color: C_LINE })
+              .alignItems(HorizontalAlign.Start)
+
+              // ---------- 家长锁 4 位 PIN ----------
+              Column() {
+                this.section('家长锁 · 4 位 PIN')
+
+                Row() {
+                  TextInput({ text: this.pinText, placeholder: '4 位数字' })
+                    .width(190).height(44).fontSize(15)
+                    .fontColor('#FFFFFF').placeholderColor('#5C5C68')
+                    .placeholderFont({ size: 15, weight: FontWeight.Normal })
+                    .backgroundColor('#14151C').borderRadius(12)
+                    // 数字键盘 + 圆点掩码：PIN 不明文显示
+                    .type(InputType.NUMBER_PASSWORD)
+                    .showPasswordIcon(false)
+                    .enableAutoFill(false)
+                    .inputFilter('[0-9]')
+                    .maxLength(4)
+                    .onChange((v: string) => { this.pinText = v; })
+                  Button('设置 / 修改')
+                    .height(44).fontSize(14).fontColor('#150A04')
+                    .backgroundColor('#FF8A3D').borderRadius(12)
+                    .margin({ left: 12 })
+                    .onClick(() => { this.savePin(); })
+                  Button('清除 PIN')
+                    .height(44).fontSize(14).fontColor('#B9B9C4')
+                    .backgroundColor('#232530').borderRadius(12)
+                    .margin({ left: 12 })
+                    .onClick(() => { this.askClearPin(); })
+                  Text(this.pinHas ? '● 已设置' : '○ 未设置')
+                    .fontSize(14).fontColor(this.pinHas ? '#7FD88A' : '#7E7E8A')
+                    .margin({ left: 16 })
+                }
+                .width('100%')
+
+                if (this.pinMsg) {
+                  Text(this.pinMsg).fontSize(13).fontColor('#7FD88A').width('100%').margin({ top: 6 })
                 }
               }
               .width('100%')
@@ -1432,49 +1468,6 @@ struct Settings {
                     .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
                 }
 
-              }
-              .width('100%')
-              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
-              .backgroundColor(C_CARD)
-              .borderRadius(20)
-              .border({ width: 1, color: C_LINE })
-              .alignItems(HorizontalAlign.Start)
-
-              // ---------- 番剧站（type 9 规则站，和资源站分开列） ----------
-              // 番剧走独立链路：规则站按番剧建条目，没有苹果CMS 的分类树，
-              // 混在资源站里会多出只有「最新更新」一类的站，点播也没法用。
-              Column() {
-                this.section('番剧站 · 番剧页专用')
-
-                if (this.bgmSites.length > 0) {
-                  ForEach(this.bgmSites, (s: SiteCfg) => {
-                    Row() {
-                      Text(s.name).fontSize(15)
-                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#E4E4EC')
-                        .layoutWeight(1).maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(this.probeLabel(s.api).length > 0 ? this.probeLabel(s.api) : '规则站')
-                        .fontSize(12)
-                        .fontColor('#8E8E9A')
-                        .margin({ right: 8 })
-                      Text(s.key === this.bgmKey ? '当前' : '切换')
-                        .fontSize(12)
-                        .fontColor(s.key === this.bgmKey ? '#FF8A3D' : '#7FD88A')
-                    }
-                    .width('100%')
-                    .padding({ left: 16, right: 16, top: 13, bottom: 13 })
-                    .backgroundColor(s.key === this.bgmKey ? '#241A0D' : '#14151C')
-                    .borderRadius(12)
-                    .margin({ bottom: 8 })
-                    .focusable(true)
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                    .onClick(() => { this.useBgmSite(s); })
-                  }, (s: SiteCfg, idx: number) => 'bgm' + idx + '|' + s.key)
-                } else {
-                  Text('这份配置里没有番剧站（type 9 规则站）。'
-                    + '番剧页只能在这类站里搜片，换一份带规则站的接口才会出现。')
-                    .fontSize(13).fontColor('#E0B341').width('100%').margin({ top: 8 })
-                }
               }
               .width('100%')
               .padding({ left: 20, right: 20, top: 6, bottom: 18 })

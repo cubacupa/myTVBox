@@ -15,6 +15,7 @@ import { QualityProbe } from '../utils/QualityProbe';
 import { PRESS_OPACITY } from '../utils/UiFx';
 
 const F_HIST: string = 'tvbox_search_history.json';
+const F_HIST_BGM: string = 'tvbox_search_history_bgm.json';
 const HIST_MAX: number = 20;
 /** 聚合搜索同时最多跑几个站（盒子 4 核，8 条车道刚好铺满又不至于打爆站点） */
 const AGG_CONCURRENCY: number = 8;
@@ -23,6 +24,9 @@ const AGG_BUDGET_MS: number = 30000;
 
 /**
  * 搜索页：当前站点搜索，或聚合配置里全部可用站点（边搜边出，进详情页即中止）。
+ *
+ * 番剧页的「搜索」按钮也跳到这里（router 参数 bgm=true）：同样的界面与聚合逻辑，
+ * 只是站点范围换成番剧站（type=9 规则站），搜索历史也单独存一份。
  *
  * 视觉跟其它页面一致：全屏渐变底 + 左侧 88 导航栏 + 34px 标题栏。
  * 主体左右分栏：左边固定一列放搜索历史 chip（本机沙箱持久化，最近用过的在最前），
@@ -52,6 +56,8 @@ struct SearchPage {
   @State scanSite: string = '';
   /** 上一轮搜完的收尾文案（「已搜 8 个站点 · 12 条结果」），新一轮开始时清掉 */
   @State scanDone: string = '';
+  /** 番剧模式：站点范围只含番剧站（type=9），当前站按番剧站算 */
+  @State bgmMode: boolean = false;
   /** 搜索代次：进详情页、页面被盖住就 +1，正在跑的站点任务发现代次变了立刻收手 */
   private gen: number = 0;
   /** 搜索轮次：每点一次搜索 +1，用来把上一轮的收尾挡在新一轮之外 */
@@ -59,22 +65,40 @@ struct SearchPage {
 
   aboutToAppear(): void {
     this.wd = '';
-    const site = AppState.currentSite;
+    const p = router.getParams() as Record<string, Object> | undefined;
+    this.bgmMode = p !== undefined && p.bgm === true;
+    const site: SiteCfg | null = this.bgmMode ? AppState.bgmSite : AppState.currentSite;
     if (site !== null) {
       this.siteName = site.name;
+    }
+    // 番剧站只有几个，聚合开着一把搜完更省事
+    if (this.bgmMode) {
+      this.agg = AppState.bgmSites().length > 1;
     }
     const ctx = getContext(this) as common.Context;
     this.history = this.readHistory(ctx);
     this.pin = PinStore.get(ctx);
     this.unlocked = PinStore.isVodUnlocked();
     // 从详情页「换个站点找」跳进来：带片名直接聚合搜一遍
-    const p = router.getParams() as Record<string, Object> | undefined;
     const kw: string = p !== undefined && typeof p.kw === 'string' ? p.kw as string : '';
     if (kw.length > 0) {
       this.agg = true;
       this.wd = kw;
       this.doSearch().catch(() => {});
     }
+  }
+
+  private histFile(): string {
+    return this.bgmMode ? F_HIST_BGM : F_HIST;
+  }
+
+  /** 站点范围：番剧模式下只认番剧站，点播模式只认采集站 */
+  private scope(): SiteCfg[] {
+    return this.bgmMode ? AppState.bgmSites() : AppState.usableSites();
+  }
+
+  private scopeCur(): SiteCfg | null {
+    return this.bgmMode ? AppState.bgmSite : AppState.currentSite;
   }
 
   /**
@@ -104,7 +128,7 @@ struct SearchPage {
   // ---------------- 搜索历史：本机文件，最近优先、去重、最多 20 条 ----------------
 
   private readHistory(ctx: common.Context): string[] {
-    const txt: string = FileStore.readText(ctx, F_HIST);
+    const txt: string = FileStore.readText(ctx, this.histFile());
     if (txt.length === 0) {
       return [];
     }
@@ -139,7 +163,7 @@ struct SearchPage {
         next.push(old);
       }
     }
-    FileStore.writeText(ctx, F_HIST, JSON.stringify(next));
+    FileStore.writeText(ctx, this.histFile(), JSON.stringify(next));
     return next;
   }
 
@@ -194,7 +218,7 @@ struct SearchPage {
   private tryDirect(w: string): boolean {
     let id: string = '';
     let site: SiteCfg | null = null;
-    const all: SiteCfg[] = AppState.usableSites();
+    const all: SiteCfg[] = this.scope();
     const mUrl: RegExpExecArray | null = /\/vod\/detail\/id\/(\d+)/i.exec(w);
     const mTag: RegExpExecArray | null = /^(.{1,20}?)\s*[#＃]\s*(\d{3,})$/.exec(w);
     // 纯数字门槛放到 5 位：1917 / 2012 这类数字片名不会被误判成 id
@@ -230,10 +254,10 @@ struct SearchPage {
       return false;
     }
     if (site === null) {
-      site = AppState.currentSite;
+      site = this.scopeCur();
     }
     if (site === null) {
-      this.msg = '没有可用的资源站';
+      this.msg = this.bgmMode ? '没有可用的番剧站' : '没有可用的资源站';
       return false;
     }
     // 跳走就等于这一轮搜索结束
@@ -329,25 +353,36 @@ struct SearchPage {
       if (this.agg) {
         // 网页模式规则要在隐藏 WebView 里真跑页面，一个站就能拖十几秒，
         // 聚合时跳过；关掉聚合单独搜这个站才有结果
-        const all = AppState.usableSites();
-        const cur = AppState.currentSite;
+        const all: SiteCfg[] = this.scope();
+        const cur: SiteCfg | null = this.scopeCur();
         const targets: SiteCfg[] = [];
+        const slow: SiteCfg[] = [];
         // 当前站排最前：用户多半是在这个站的片单里点到搜索的，它最可能有片
-        if (cur !== null && !SiteApi.isWebRule(cur)) {
-          targets.push(cur);
+        if (cur !== null) {
+          if (this.bgmMode || !SiteApi.isWebRule(cur)) {
+            targets.push(cur);
+          }
         }
         for (const s of all) {
-          if (SiteApi.isWebRule(s)) {
+          if (cur !== null && s.key === cur.key) {
             continue;
           }
-          if (cur !== null && s.key === cur.key) {
+          if (SiteApi.isWebRule(s)) {
+            // 番剧模式下网页规则站不能丢（用户就是限定在番剧站里搜），
+            // 挪到队尾：它们要在 WebView 里跑十几秒，别挡住快的
+            if (this.bgmMode) {
+              slow.push(s);
+            }
             continue;
           }
           targets.push(s);
         }
+        for (const s of slow) {
+          targets.push(s);
+        }
         this.scanTotal = targets.length;
         if (targets.length === 0) {
-          this.msg = '没有可用的资源站';
+          this.msg = this.bgmMode ? '没有可用的番剧站' : '没有可用的资源站';
           return;
         }
         // 8 条车道并发：一个站卡死只浪费它自己那条，其余照跑；谁先回来谁的结果先上屏。
@@ -385,8 +420,10 @@ struct SearchPage {
                 if (got.length > 0) {
                   // 一个站搜完就并一批进列表：先出来的先能点，不用等全场搜完
                   this.items = this.items.concat(got);
-                  RatingStore.warm(got);
-                  QualityProbe.enqueueGroups(all, got, onQuality);
+                  if (!this.bgmMode) {
+                    RatingStore.warm(got);
+                    QualityProbe.enqueueGroups(all, got, onQuality);
+                  }
                 }
               }
             } catch (e) {
@@ -417,9 +454,9 @@ struct SearchPage {
         Promise.all(lanes).then(() => finish()).catch(() => finish());
         return;
       }
-      const site = AppState.currentSite;
+      const site: SiteCfg | null = this.scopeCur();
       if (site === null) {
-        this.msg = '没有可用的资源站';
+        this.msg = this.bgmMode ? '没有可用的番剧站' : '没有可用的资源站';
         this.loading = false;
         return;
       }
@@ -447,9 +484,9 @@ struct SearchPage {
         }
       }
       this.items = got;
-      if (got.length > 0) {
+      if (got.length > 0 && !this.bgmMode) {
         RatingStore.warm(got);
-        QualityProbe.enqueueGroups(AppState.usableSites(), got, onQuality);
+        QualityProbe.enqueueGroups(this.scope(), got, onQuality);
       }
       this.scanDone = '已搜 1 个站点 · ' + got.length + ' 条结果';
       this.loading = false;
@@ -462,8 +499,8 @@ struct SearchPage {
   private goDetail(item: VodItem): void {
     // 进详情页就等于「这一轮搜索到此为止」，剩下的站点不搜了
     this.gen++;
-    const site = AppState.currentSite;
-    let key = item.site_key ? item.site_key : '';
+    const site: SiteCfg | null = this.scopeCur();
+    let key: string = item.site_key ? item.site_key : '';
     if (!key && site !== null) {
       key = site.key;
     }
@@ -572,7 +609,7 @@ struct SearchPage {
         return;
       }
       const ctx = getContext(this) as common.Context;
-      FileStore.remove(ctx, F_HIST);
+      FileStore.remove(ctx, this.histFile());
       this.history = [];
       this.confirmClear = false;
     })
@@ -676,7 +713,7 @@ struct SearchPage {
         .justifyContent(FlexAlign.Center)
       } else if (this.items.length === 0) {
         Column({ space: 12 }) {
-          Text('输入片名开始搜索')
+          Text(this.bgmMode ? '输入番剧名开始搜索' : '输入片名开始搜索')
             .fontSize(20)
             .fontColor('#DDDDE6')
           Text('也可以点左边的历史关键词')
@@ -726,17 +763,19 @@ struct SearchPage {
         })
 
       Row() {
-        SideNav({ active: 1 })
+        SideNav({ active: this.bgmMode ? 8 : 1 })
         // layoutWeight(1)：写 width('100%') 会把左侧 88 的导航栏顶出屏幕
         Column() {
           // ---------- 顶栏 ----------
           Row() {
             Row({ space: 12 }) {
-              Text('搜索')
+              Text(this.bgmMode ? '番剧搜索' : '搜索')
                 .fontSize(34)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')
-              Text(this.agg ? '聚合全部可用站点' : this.siteName)
+              Text(this.agg
+                ? (this.bgmMode ? '聚合全部番剧站' : '聚合全部可用站点')
+                : this.siteName)
                 .fontSize(12.5)
                 .fontColor('#8E8E9A')
                 .padding({ left: 9, right: 9, top: 3, bottom: 3 })
@@ -759,7 +798,7 @@ struct SearchPage {
 
           // ---------- 搜索输入行 ----------
           Row({ space: 12 }) {
-            TextInput({ text: this.wd, placeholder: '输入片名，OK 键搜索' })
+            TextInput({ text: this.wd, placeholder: this.bgmMode ? '输入番剧名，OK 键搜索' : '输入片名，OK 键搜索' })
               .layoutWeight(1)
               .height(48)
               .fontSize(16)

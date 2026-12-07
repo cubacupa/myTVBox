@@ -18,7 +18,7 @@ import { FileStore } from './FileStore';
 const F_PIN: string = 'tvbox_pin.json';
 /** 解锁有效期：30 分钟。够看完一集，又不会让解锁态跟着长驻进程一起留好几天 */
 const UNLOCK_TTL_MS: number = 30 * 60 * 1000;
-const WORDS: string[] = ['伦理', '理论', '福利', '三级', '性', '色情', '情色', '写真', '擦边'];
+const WORDS: string[] = ['伦理', '理论', '福利', '三级', '性', '色情', '情色', '写真', '擦边', '里番'];
 
 export class PinStore {
   /** 点播分类 / 历史页各自的解锁态与解锁时刻（进程内存，不落盘） */
