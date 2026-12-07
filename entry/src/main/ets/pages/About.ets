@@ -206,6 +206,7 @@ export struct About {
       this.credit('豆瓣公开接口', '评分、类型、片长、剧照')
       this.credit('第三方采集站', '片名、线路、播放地址')
       this.credit('HarmonyOS ArkUI', '界面与媒体播放能力')
+      this.credit('点阵字体 · OFL 1.1', 'Ark Pixel、Silkscreen（电台液晶屏）')
       Text('以上内容版权均归各自权利人所有，本应用只做展示。')
         .fontSize(12)
         .fontColor(C_DIM)

@@ -8,6 +8,8 @@
 | **Marco Movie** | [Pilipala9919/MarcoMovie](https://github.com/Pilipala9919/MarcoMovie)，Copyright (C) 2026 Pilipala | GPL-3.0-only | `entry/src/main/resources/rawfile/catpaw/` 下的脚本宿主与站点适配器 |
 | **dr_py**（drpy 运行时上游） | [hjdhnx/dr_py](https://github.com/hjdhnx/dr_py) `ca23ffdb`，来源与 SHA-256 见 `catpaw/drpy-provenance.json` | LGPL-3.0-only | `catpaw/drpy-core.js`、`catpaw/drpy-encoding.cjs`、`catpaw/drpy-dependencies.js` 等 |
 | **QuickJS** | [quickjs-ng](https://github.com/quickjs-ng/quickjs)，Copyright (c) Fabrice Bellard / Charlie Gordon / Ben Noordhuis / Saúl Ibarra Corretgé | MIT | `entry/src/main/cpp/quickjs/` |
+| **Ark Pixel Font** | [TakWolf/ark-pixel-font](https://github.com/TakWolf/ark-pixel-font) 12px 比例宽度简体中文版（已裁剪字符集） | SIL OFL 1.1 | `entry/src/main/resources/rawfile/fonts/ark-pixel-12.ttf`（电台液晶屏点阵字） |
+| **Silkscreen** | [google/fonts: ofl/silkscreen](https://github.com/google/fonts/tree/main/ofl/silkscreen) | SIL OFL 1.1 | `entry/src/main/resources/rawfile/fonts/silkscreen.ttf`（英文点阵字） |
 | drpy 运行时依赖 | cheerio、CryptoJS、JSEncrypt、jsep 等，逐个包的版本与许可记录在 `catpaw/drpy-provenance.json` 的 `packages` 段 | MIT / ISC / BSD 等（见记录） | `catpaw/drpy-dependencies.js` |
 
 ## 关于修改
@@ -30,3 +32,14 @@
 drpy 上游是 LGPL-3.0-only，Marco Movie 的适配器与脚本宿主是 GPL-3.0-only。
 本工程把两者与本工程代码一起打包进同一个 HAP 分发，因此整体按 **GPL-3.0-only** 发布
 （LGPL-3.0 第 3 条允许把 LGPL 作品并入 GPLv3 作品）。QuickJS 为 MIT，与 GPL 兼容。
+
+## 字体
+
+电台页液晶屏的跑马灯用两套点阵字体，均为 SIL OFL 1.1，可随包分发：
+
+| 字体 | 用途 | 文件 |
+| --- | --- | --- |
+| Ark Pixel 12px | 中文台名，12 设计像素一格，1 格/设计像素 | `rawfile/fonts/ark-pixel-12.ttf` |
+| Silkscreen | 纯 ASCII 台名，8 设计像素 em、大写 5 像素高，2 格/设计像素 | `rawfile/fonts/silkscreen.ttf` |
+
+来源与许可原文见 `entry/src/main/resources/rawfile/fonts/NOTICE.txt`，按 OFL 要求随包保留，勿删。

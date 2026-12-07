@@ -27,3 +27,9 @@ Copyright (C) 2026 cubacupa (@cubacupa)
 本程序是播放工具，不附带、不推荐任何视听内容、内容订阅、配置地址、
 账号或付费服务；使用者需自行取得合法授权的内容与配置。
 本许可证不授予任何商标或品牌的使用许可。
+
+  Ark Pixel Font（https://github.com/TakWolf/ark-pixel-font）
+  Silkscreen（https://github.com/google/fonts/tree/main/ofl/silkscreen）
+  SIL Open Font License 1.1
+    entry/src/main/resources/rawfile/fonts/ 下的两个字库文件，用于电台液晶屏点阵字。
+    来源与许可说明随包保留在同目录 NOTICE.txt，勿删。

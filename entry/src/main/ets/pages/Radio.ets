@@ -1,4 +1,6 @@
 import { common } from '@kit.AbilityKit';
+import { UIContext } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EpgNowNext, EpgProg } from '../utils/EpgStore';
 import { RadioEpg } from '../utils/RadioEpg';
 import { RadioStation, RadioApi } from '../utils/RadioApi';
@@ -12,10 +14,11 @@ const TAB_FAV: number = 1;
 const TAB_RECENT: number = 2;
 
 /**
- * 液晶屏动效，用户在底行手动切换三种：
+ * 液晶屏动效，用户在底行手动切换四种：
  * 0 波浪（左侧竖直亮带向右铺成曲面）
  * 1 漩涡（多条旋臂绕中心旋转）
  * 2 放射（中心亮核向外密铺射线，各线长度伸缩，星系穿梭感）
+ * 3 跑马（台名按 40×14 点阵从右向左滚，短名居中不动）
  * Canvas 手绘，每帧只重画 284×92 这一块，不动 @State。
  * 只有 isLive() 为真才动，停了只留一条静线。
  */
@@ -28,6 +31,35 @@ const GRID_ROWS: number = 26;
 const FX_WAVE: number = 0;
 const FX_VORTEX: number = 1;
 const FX_RADIAL: number = 2;
+const FX_LED: number = 3;
+/** 跑马灯：40 列 × 14 行的点阵栅格、每帧步进（格）、一轮尾部留白（格） */
+const LED_COLS: number = 40;
+const LED_ROWS: number = 14;
+const LED_STEP: number = 0.30;
+const LED_GAP: number = 6;
+/**
+ * 点阵字体（OFL 1.1，随包放在 rawfile/fonts/，声明见同目录 NOTICE.txt）。
+ * 中文 Ark Pixel 12px：12 设计像素一个 em，1 格/设计像素 → 一个字正好 12 格宽；
+ * 英文 Silkscreen：8 设计像素 em，2 格/设计像素 → 大写 10 格高，跟中文的 11 行才成比例。
+ * 两套参数缺一不可，按同一个 1 格/像素画英文，字只有 5 行高，会明显偏小。
+ */
+const LED_FAMILY_CJK: string = 'led-pixel-cjk';
+const LED_FAMILY_ASCII: string = 'led-pixel-en';
+let ledFontsReady: boolean = false;
+
+function ensureLedFonts(ui: UIContext): void {
+  if (ledFontsReady) {
+    return;
+  }
+  ledFontsReady = true;
+  try {
+    ui.getFont().registerFont({ familyName: LED_FAMILY_CJK, familySrc: '/fonts/ark-pixel-12.ttf' });
+    ui.getFont().registerFont({ familyName: LED_FAMILY_ASCII, familySrc: '/fonts/silkscreen.ttf' });
+    hilog.info(0x0000, 'TVBOX_RADIO', 'led fonts registered');
+  } catch (e) {
+    hilog.error(0x0000, 'TVBOX_RADIO', 'led font register failed: %{public}s', JSON.stringify(e));
+  }
+}
 /** 漩涡：铺满全屏的粒子网格列/行数 + 旋臂数 */
 const VORTEX_COLS: number = 92;
 const VORTEX_ROWS: number = 32;
@@ -162,7 +194,7 @@ struct RadioPage {
   @State listTick: number = 0;
   /** 节目换档时 +1：列表/精选格里的「正在播」靠它重画 */
   @State epgTick: number = 0;
-  /** 液晶屏动效：0 波浪 / 1 漩涡 / 2 放射，用户在底行手动切换 */
+  /** 液晶屏动效：0 波浪 / 1 漩涡 / 2 放射 / 3 跑马，用户在底行手动切换 */
   @State fxMode: number = FX_WAVE;
 
   private player: RadioPlayer = new RadioPlayer();
@@ -176,14 +208,22 @@ struct RadioPage {
   // 声波点阵：Canvas 由结构持有，定时器只重画 context，不动 @State
   private waveCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private waveReady: boolean = false;
+  /** 1vp 等于多少物理 px。Canvas 的 font 字符串按 px 解释，坐标按 vp，必须换算 */
+  private dpr: number = 1;
   private waveT: number = 0;
   private waveSpeed: number = 0.03;
   private waveSpeedTarget: number = 0.03;
   private waveSpeedTick: number = 0;
   /** 放射线场：实例字段持有，角度固定、每帧只改长度，不碰 @State */
   private rays: Ray[] = [];
+  /** 跑马灯：滚动相位（格）、当前文字的缓存 key（换台才归零，避免同名重算） */
+  private ledPhase: number = 0;
+  private ledKey: string = '';
+  private ledLogged: string = '';
 
   aboutToAppear(): void {
+    ensureLedFonts(this.getUIContext());
+    this.dpr = this.getUIContext().vp2px(1);
     this.ctx = getContext(this) as common.Context;
     RadioStore.init(this.ctx);
     this.vol = RadioStore.volume();
@@ -294,6 +334,8 @@ struct RadioPage {
   /** 用户在底行点选动效 */
   private setFx(mode: number): void {
     this.fxMode = mode;
+    // 切回跑马灯时从最右重新入画，别接着上一次的相位
+    this.ledPhase = 0;
   }
 
   private selectStation(s: RadioStation, autoplay: boolean): void {
@@ -607,7 +649,9 @@ struct RadioPage {
     }
     this.waveSpeed += (this.waveSpeedTarget - this.waveSpeed) * 0.05;
     this.waveT += this.waveSpeed;
-    if (this.fxMode === FX_VORTEX) {
+    if (this.fxMode === FX_LED) {
+      this.drawLed(g);
+    } else if (this.fxMode === FX_VORTEX) {
       this.drawVortex(g, this.waveT);
     } else if (this.fxMode === FX_RADIAL) {
       this.drawRadial(g, this.waveT);
@@ -615,6 +659,90 @@ struct RadioPage {
       this.drawPerspective(g, this.waveT);
     }
     g.globalAlpha = 1;
+  }
+
+  /**
+   * 动效四：点阵跑马灯。
+   *
+   * 台名画满整屏再从右向左滚；文字宽度不超过 40 列就居中静止（几个字滚起来反而晃眼）。
+   * 点阵的缝不是用纸色画线，而是 destination-out 擦出来的：屏底是渐变，
+   * 用纯色画缝会留下一道道横条；擦成透明才透得出底下的液晶渐变。
+   * 每帧只画一次字 + 55 条缝，比三种粒子动效都轻。
+   */
+  private drawLed(g: CanvasRenderingContext2D): void {
+    const name: string = this.cur !== null ? (this.cur as RadioStation).name : '';
+    const text: string = name.length > 0 ? name : '网络电台';
+    if (this.ledKey !== text) {
+      // 换台：从头开始，不停在上一台的相位上
+      this.ledKey = text;
+      this.ledPhase = 0;
+
+    }
+    const cw: number = WAVE_W / LED_COLS;
+    const ch: number = WAVE_H / LED_ROWS;
+    const ascii: boolean = /^[\x20-\x7E]*$/.test(text);
+    const pxPerEm: number = ascii ? 8 : 12;
+    const cellsPerPx: number = ascii ? 2 : 1;
+    // 字体的墨迹度量（取自 ttf 本身，不是估的）：Ark Pixel 基线以上 10 个设计像素、
+    // 汉字墨高 11；Silkscreen 大写基线以上 5 个设计像素、墨高 5。
+    const inkAbove: number = (ascii ? 5 : 10) * cellsPerPx;
+    // 实测墨高比设计值多 0.2 行（格子非正方 + 抗锯齿的边），按 11.2 行居中才是真居中
+    const inkRows: number = (ascii ? 5 : 11) * cellsPerPx + 0.2;
+    const topRow: number = (LED_ROWS - inkRows) / 2;
+    g.globalAlpha = 1;
+    // 字号必须乘密度：ArkUI Canvas 的 font 字符串按物理 px 解释，而 fillText 的坐标是 vp
+    g.font = (pxPerEm * cellsPerPx * cw * this.dpr).toFixed(2) + 'px ' + (ascii ? LED_FAMILY_ASCII : LED_FAMILY_CJK);
+    g.textAlign = 'left';
+    // 基线必须落在格线上，否则字形卡在半格，格缝会把笔画切成碎点
+    g.textBaseline = 'alphabetic';
+    const tw: number = g.measureText(text).width;
+    const textCols: number = Math.ceil(tw / cw) + 3;
+    if (this.ledKey !== this.ledLogged) {
+      this.ledLogged = this.ledKey;
+      hilog.info(0x0000, 'TVBOX_RADIO', 'led key=%{public}s tw=%{public}s cols=%{public}s',
+        text, tw.toFixed(1), String(textCols));
+    }
+    g.fillStyle = '#28341C';
+    // 格子 7.1 × 6.57，不是正方：先按方格画字，再把纵向压扁 ch/cw，
+    // 这样一个中文字是 12 格宽 × 11 行高（跟安卓 SS 采样同一套比例）
+    const k: number = ch / cw;
+    const baseY: number = (topRow + inkAbove) * cw;
+    g.save();
+    g.scale(1, k);
+    if (textCols <= LED_COLS) {
+      const x: number = Math.round(((WAVE_W - tw) * 0.5) / cw) * cw;
+      g.fillText(text, x, baseY);
+    } else {
+      // 一条 textCols+6 列的长带首尾相接循环：前一份还没走完，后一份已经从右边进来。
+      // 点阵只能整格位移，落在半格上笔画会被格缝切碎，所以相位取整后再上车。
+      const period: number = textCols + LED_GAP;
+      const cell: number = Math.round(this.ledPhase);
+      this.ledPhase += LED_STEP;
+      if (this.ledPhase > period * 100) {
+        this.ledPhase = this.ledPhase % period;
+      }
+      let dx: number = WAVE_W - (cell % period) * cw;
+      for (let n: number = 0; n < 4 && dx + tw > 0; n++) {
+        if (dx <= WAVE_W) {
+          g.fillText(text, dx, baseY);
+        }
+        dx -= period * cw;
+      }
+    }
+    g.restore();
+
+    // 擦格缝：竖缝按列，横缝按行，都是 1px
+    g.globalCompositeOperation = 'destination-out';
+    g.fillStyle = '#000000';
+    for (let c: number = 0; c <= LED_COLS; c++) {
+      g.fillRect(c * cw, 0, 1, WAVE_H);
+    }
+    // 横缝跟着字的基线一起下移 topRow 行：缝仍压在字的像素边界上，字才能真正居中
+    const seamY0: number = topRow * ch;
+    for (let r: number = 0; r <= LED_ROWS + 1; r++) {
+      g.fillRect(0, seamY0 + r * ch, WAVE_W, 1);
+    }
+    g.globalCompositeOperation = 'source-over';
   }
 
   /**
@@ -957,6 +1085,8 @@ struct RadioPage {
             this.fxChip('漩涡', FX_VORTEX)
             Text('｜').fontSize(9).fontColor('#84946C')
             this.fxChip('放射', FX_RADIAL)
+            Text('｜').fontSize(9).fontColor('#84946C')
+            this.fxChip('跑马', FX_LED)
           }
         }
         .width(WAVE_W)
