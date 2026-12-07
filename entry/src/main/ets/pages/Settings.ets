@@ -723,21 +723,37 @@ struct Settings {
 
   // ---------- UI ----------
 
+  /**
+   * 卡片标题。base 传常量文案，countOf 传 'vod' / 'bgm' 表示后面要挂计数。
+   * 计数刻意在 secTitle() 里读 this：@Builder 的参数按值传递，把长度拼进实参不会跟着列表刷新。
+   */
   @Builder
-  section(title: string) {
+  section(title: string, countOf: string = '') {
     Row({ space: 9 }) {
       Row()
         .width(3)
         .height(13)
         .borderRadius(2)
         .backgroundColor(C_ACCENT)
-      Text(title)
+      Text(this.secTitle(title, countOf))
         .fontSize(13.5)
         .fontColor('#C9C9D4')
         .fontWeight(FontWeight.Medium)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
     .margin({ top: 12, bottom: 14 })
+  }
+
+  private secTitle(base: string, countOf: string): string {
+    if (countOf === 'vod') {
+      return base + '（' + this.saved.length.toString() + '个接口）';
+    }
+    if (countOf === 'bgm') {
+      return base + '（' + this.bgmSites.length.toString() + '个规则）';
+    }
+    return base;
   }
 
   /**
@@ -966,7 +982,7 @@ struct Settings {
             Column({ space: 14 }) {
               // ---------- 点播源：输入区 + 已保存接口 + 多仓仓库，同一张卡 ----------
               Column() {
-                this.section('点播源 · 影视 / 剧集（站点 + 解析）')
+                this.section('点播源 · 影视', 'vod')
 
                 Row() {
                   this.vodNameBox()
@@ -1274,7 +1290,7 @@ struct Settings {
               // 番剧走独立链路：规则站按番剧建条目，没有苹果CMS 的分类树，
               // 混在资源站里会多出只有「最新更新」一类的站，点播也没法用。
               Column() {
-                this.section('番剧源 · 追番必用')
+                this.section('番剧源 · 追番必用', 'bgm')
                 Row() {
                   TextInput({
                     text: this.ruleText,
