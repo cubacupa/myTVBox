@@ -765,7 +765,30 @@ export class KazumiRuleApi {
     vars['keyword'] = wd;
     vars['page'] = String(page);
     vars['offset'] = String((page - 1) * limit);
-    const text: string = await requestText(r.searchApi, vars);
+    // 有的规则把 offset 写死成 "0"（giriGiriLove 就是），@offset 占位符根本替换不到，
+    // 结果翻页永远返回第一页。这里把分页参数算成真实值直接写进 query，
+    // @offset 写法的规则结果一样，两种都能翻。
+    const src: Record<string, Object> = r.searchApi.query ?? newBag();
+    const q: Record<string, Object> = newBag();
+    for (const k of Object.keys(src)) {
+      if (k === 'offset') {
+        q[k] = String((page - 1) * limit);
+      } else if (k === 'page') {
+        q[k] = String(page);
+      } else {
+        const v: Object | undefined = src[k];
+        q[k] = v === undefined || v === null ? '' : v;
+      }
+    }
+    const req: ApiRequest = {
+      url: r.searchApi.url,
+      method: r.searchApi.method ?? 'GET',
+      query: q,
+      headers: r.searchApi.headers ?? newBag(),
+      bodyType: r.searchApi.bodyType ?? 'json',
+      body: r.searchApi.body ?? newBag()
+    };
+    const text: string = await requestText(req, vars);
     const root: Object = JSON.parse(text) as Object;
     const rows: Object[] = pick(root, r.searchListPath);
     const items: VodItem[] = KazumiRuleApi.rowsToItems(r, rows);
@@ -1063,6 +1086,69 @@ export class KazumiRuleApi {
   }
 
   /**
+   * API 型分类浏览：不抓网页，直接用规则自己的列表接口 + 一个分类参数。
+   *
+   * giriGiriLove 是这种站：前端是 SPA，网页上抠不到列表；但它的 JSON 接口
+   * （和搜索同一个 url）认 `vod_class=热血`。规则把关键词放在 query 的 @keyword 上
+   * （giri 里那个键叫 vod_name），这里把它换成 cat.apiParam=cat.apiValue，
+   * 其余参数（limit 等）与分页规则原样保留，所以「加载更多」照旧。
+   */
+  static async browseApiCategory(r: KazumiRule, cat: RuleCategory, page: number): Promise<KazumiListResult> {
+    const empty: KazumiListResult = { items: new Array<VodItem>(), total: 0 };
+    const param: string = cat.apiParam === undefined ? '' : cat.apiParam;
+    if (r.searchApi === null || param.length === 0) {
+      return empty;
+    }
+    const src: Record<string, Object> = r.searchApi.query ?? newBag();
+    // 先定 limit：分页偏移要按它算
+    let limit: number = 24;
+    for (const k of Object.keys(src)) {
+      if (k === 'limit') {
+        const n: number = Number(String(src[k] ?? ''));
+        if (n > 0) {
+          limit = n;
+        }
+      }
+    }
+    const q: Record<string, Object> = newBag();
+    for (const k of Object.keys(src)) {
+      const v: string = String(src[k] ?? '');
+      if (v === '@keyword') {
+        q[param] = cat.apiValue === undefined ? '' : cat.apiValue;
+        continue;
+      }
+      // 这类规则的 offset 常常写死成 "0"（giri 就是），@offset 占位符根本不存在，
+      // 所以分级浏览直接按页码算出真实偏移，不指望模板替换
+      if (k === 'offset') {
+        q[k] = String((page - 1) * limit);
+        continue;
+      }
+      if (k === 'page') {
+        q[k] = String(page);
+        continue;
+      }
+      q[k] = v;
+    }
+    const req: ApiRequest = {
+      url: r.searchApi.url,
+      method: r.searchApi.method ?? 'GET',
+      query: q,
+      headers: r.searchApi.headers ?? newBag(),
+      bodyType: r.searchApi.bodyType ?? 'json',
+      body: r.searchApi.body ?? newBag()
+    };
+    const vars: Record<string, Object> = JSON.parse(
+      '{"keyword":"","page":"","offset":""}') as Record<string, Object>;
+    vars['page'] = String(page);
+    vars['offset'] = String((page - 1) * limit);
+    const text: string = await requestText(req, vars);
+    const root: Object = JSON.parse(text) as Object;
+    const rows: Object[] = pick(root, r.searchListPath);
+    const items: VodItem[] = KazumiRuleApi.rowsToItems(r, rows);
+    return { items: items, total: KazumiRuleApi.totalOf(root, items.length) };
+  }
+
+  /**
    * 分类浏览：打开站点的列表页（MacCMS 的 vodshow），按预设 XPath 取
    * 「片名 + 详情链接 + 海报」。规则本身没有分类概念，分类是 App 侧补的，
    * 见 utils/RuleCategories.ets。
@@ -1072,11 +1158,21 @@ export class KazumiRuleApi {
   static async browseCategory(r: KazumiRule, cat: RuleCategory, page: number): Promise<KazumiListResult> {
     // MacCMS 第一页没有页码段（`1-----------.html`），模板统一写成 path + '@page---'，
     // 所以第 1 页要把 @page 换成空串才得到真实地址，换成 '1' 成了 `1--------1---`。
-    // 另一种站（如 /type/xxx_2.html）页码前带下划线，模板写 `_@page`：
-    // 第 1 页要连前导下划线一起去掉，否则会得到 /type/xxx_.html。
+    // 另一种站（如 /type/xxx_2.html）页码前带下划线，模板写 `_@page`；
+    // DM84 这种 /list-1-2.html 的前缀是连字符，模板写 `-@page`。
+    // 两者的共同点：第 1 页要把「页码前面的那个分隔符」一起去掉，否则会得到 /type/xxx_.html。
     let url: string = cat.url.split('@page').join(page <= 1 ? '' : String(page));
     if (page <= 1) {
-      url = url.replace(/_(\.html|\.shtml|\.html\?|$)/, '$1');
+      url = url.replace(/[-_](\.html|\.shtml|\.html\?|$)/, '$1');
+    }
+    // 预设只写路径（/list-1-2.html）时，主机名取规则自己的 baseURL：
+    // 这类站常换域名，写死域名等于过几天就失效
+    if (url.charAt(0) === '/') {
+      let base: string = (r.baseURL ?? '').trim();
+      while (base.length > 0 && base.charAt(base.length - 1) === '/') {
+        base = base.substring(0, base.length - 1);
+      }
+      url = base + url;
     }
     const rows = await sniffer.xpathRows(url, cat.list, cat.nameX, cat.href, 16000, cat.pic);
     const items: VodItem[] = [];

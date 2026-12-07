@@ -28,6 +28,13 @@ export interface RuleCategory {
   href: string;
   /** XPath：条目里的海报 img */
   pic: string;
+  /**
+   * API 型分类（走规则自己的 searchApiConfig，不抓网页）：
+   * 把搜索参数里值为 @keyword 的那个键换成 apiParam=apiValue。
+   * giriGiriLove 就是这种——站点只给 JSON 接口，没有可抓的分类页。
+   */
+  apiParam?: string;
+  apiValue?: string;
 }
 
 /** 7sefun 的列表页结构：div.video.anim > a.video-wrapper > img.videoimg + div.video-name */
@@ -142,11 +149,74 @@ const SEVEN_CATS: RuleCategory[] = [
   seven('番剧·Netflix', '1---Netflix-----')
 ];
 
+/** DM84（动漫巴士 dm84.tv）的列表页结构：li > div.item > a.cover.lazy + a.title + span.desc */
+const DM84_LIST: string = '//li/div[contains(@class,"item")]';
+const DM84_NAME: string = '//a[contains(@class,"title")]';
+const DM84_HREF: string = '//a[contains(@class,"title")]';
+const DM84_PIC: string = '//a[contains(@class,"cover")]';
+
+function dm84(name: string, typeId: string): RuleCategory {
+  const c: RuleCategory = {
+    name: name,
+    // 站点会换域名（dm84.tv / dmbus.cc 都是它），所以只写路径，主机名用规则自己的 baseURL。
+    // 第 1 页没有页码段（/list-1.html），第 N 页是 /list-1-N.html，
+    // 靠 browseCategory 对第 1 页去掉「-.html」里的那个连字符
+    url: '/list-' + typeId + '-@page.html',
+    list: DM84_LIST,
+    nameX: DM84_NAME,
+    href: DM84_HREF,
+    pic: DM84_PIC
+  };
+  return c;
+}
+
+/** DM84 主分类，id 取自首页导航的 /list-{id}.html */
+const DM84_CATS: RuleCategory[] = [
+  dm84('国漫', '1'),
+  dm84('日漫', '2'),
+  dm84('欧美动漫', '3'),
+  dm84('电影', '4')
+];
+
+/**
+ * giriGiriLove（ani.girigirilove.com）没有可抓的分类页——站点是 React SPA，
+ * 但它的 JSON 接口自报题材表（`api.php/Vod/get_class`），列表接口也认 `vod_class`。
+ * 所以这类分类只给名字：真正请求时把规则搜索参数里的 vod_name 换成 vod_class=题材。
+ */
+function giri(name: string): RuleCategory {
+  const c: RuleCategory = {
+    name: name,
+    url: '',
+    list: '',
+    nameX: '',
+    href: '',
+    pic: '',
+    apiParam: 'vod_class',
+    apiValue: name
+  };
+  return c;
+}
+
+/** 题材名照抄接口 get_class 的返回（只是把热门的排前面），瞎编一个不存在的题材点进去就是空列表 */
+const GIRI_CATS: RuleCategory[] = [
+  giri('热血'), giri('奇幻'), giri('冒险'), giri('爱情'), giri('喜剧'),
+  giri('剧情'), giri('科幻'), giri('悬疑'), giri('恐怖'), giri('动作'),
+  giri('战争'), giri('校园'), giri('后宫'), giri('运动'), giri('职场'),
+  giri('百合'), giri('乙女'), giri('机甲'), giri('日常'), giri('魔法少女'),
+  giri('异世界'), giri('爱抖露'), giri('音乐'), giri('萌')
+];
+
 /** 站点指纹 → 分类列表。用域名子串匹配，换域名（.top/.com）也能命中。 */
 function presetsFor(baseURL: string): RuleCategory[] {
   const low: string = baseURL.toLowerCase();
   if (low.indexOf('7sefun') >= 0) {
     return SEVEN_CATS;
+  }
+  if (low.indexOf('girigirilove') >= 0) {
+    return GIRI_CATS;
+  }
+  if (low.indexOf('dm84') >= 0 || low.indexOf('dmbus') >= 0) {
+    return DM84_CATS;
   }
   if (low.indexOf('moonci') >= 0 || low.indexOf('aafun') >= 0) {
     return AAFUN_CATS;

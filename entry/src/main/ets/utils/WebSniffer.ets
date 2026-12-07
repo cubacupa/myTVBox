@@ -566,7 +566,8 @@ class WebSnifferImpl {
       // 懒加载站点把真图放 data-src/data-original，src 常是有效但纯色的占位图
       // （onError 不触发，界面就一直黑框）。先跳过占位图取真地址，全是占位再兜第一个。
       'function picOf(im){if(!im||!im.getAttribute)return "";' +
-      'var c=[im.getAttribute("data-src"),im.getAttribute("data-original"),im.getAttribute("src")];' +
+      'var c=[im.getAttribute("data-src"),im.getAttribute("data-original"),im.getAttribute("data-bg"),' +
+      'im.getAttribute("data-background"),im.getAttribute("src")];' +
       'var bad=/(placeholder|loading|lazy|blank|nopic|no[_-]?pic|default)|^data:/i;' +
       'var k,v;for(k=0;k<c.length;k++){v=String(c[k]||"").trim();if(v&&!bad.test(v))return v;}' +
       'for(k=0;k<c.length;k++){v=String(c[k]||"").trim();if(v)return v;}return "";}' +

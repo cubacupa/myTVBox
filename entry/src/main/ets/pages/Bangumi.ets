@@ -359,12 +359,22 @@ struct Bangumi {
       let pageCount: number = 1;
       let total: number = 0;
       if (cat >= 0 && this.ruleObj !== null && cat < this.cats.length) {
-        // 网页分类：站点自己的列表页，没有总页数 —— 这一页还有东西就认为能往下翻
-        const got: KazumiListResult = await KazumiRuleApi.browseCategory(
-          this.ruleObj, this.cats[cat], page);
+        // 分类浏览两条路：网页分类（抓站点列表页，如 7sefun/DM84）和
+        // API 分类（换个请求参数，如 giriGiriLove 的 vod_class），由预设里的 apiParam 区分
+        const rc: RuleCategory = this.cats[cat];
+        const apiParam: string = rc.apiParam === undefined ? '' : rc.apiParam;
+        const got: KazumiListResult = apiParam.length > 0
+          ? await KazumiRuleApi.browseApiCategory(this.ruleObj, rc, page)
+          : await KazumiRuleApi.browseCategory(this.ruleObj, rc, page);
         add = got.items;
-        pageCount = add.length > 0 ? page + 1 : page;
-        total = 0;
+        total = apiParam.length > 0 ? got.total : 0;
+        // 网页分类没有总页数，这一页还有东西就认为能往下翻；
+        // API 分类给得出总数，算到最后一页就停
+        if (total > 0) {
+          pageCount = page * add.length < total ? page + 1 : page;
+        } else {
+          pageCount = add.length > 0 ? page + 1 : page;
+        }
       } else {
         const r: VodListResult = await SiteApi.getList(site, '', page, '');
         add = r.items;
@@ -378,9 +388,14 @@ struct Bangumi {
       hilog.info(0x0000, 'TVBOX_BGM', 'lib site=%{public}s cat=%{public}d p=%{public}d ret=%{public}d ms=%{public}d',
         site.name, cat, page, add.length, Date.now() - t0);
       if (add.length === 0) {
-        this.libErr = cat >= 0
-          ? '这个分类没有返回内容，换个分类或改用搜索'
-          : '这个站暂时没返回内容';
+        if (page > 1) {
+          // 翻到头了：别报「这个分类没内容」，那会把已经铺好的海报墙说成空的
+          this.libPageCount = page - 1;
+        } else {
+          this.libErr = cat >= 0
+            ? '这个分类没有返回内容，换个分类或改用搜索'
+            : '这个站暂时没返回内容';
+        }
       }
     } catch (e) {
       this.libErr = (e as Error).message;
@@ -710,17 +725,17 @@ struct Bangumi {
     if (this.tab === 0) {
       return this.srcName.length > 0 ? this.srcName : (this.loading ? '正在取放送表…' : '');
     }
-    // 网页分类不给总页数/总数，宁可不显示也不报个假数字
-    if (this.catIdx >= 0) {
+    // 网页分类不给总数，宁可不显示也不报个假数字；API 分类（giri）报得出真数，照常显示
+    if (this.catIdx >= 0 && this.libTotal === 0) {
       return '';
     }
     return this.libTotal > 0 ? '共 ' + this.libTotal.toString() + ' 部' : '';
   }
 
   /**
-   * 番剧库的分类栏：站点自己网页上的分类，靠 utils/RuleCategories.ets 的预设接回来
-   * （7sefun 番剧·热血 / 番剧·恋爱 …、aafun 新番/番剧/剧场、LMM 的动漫分类）。
-   * 站点没登记预设就没有这一行，列表仍走全库浏览。
+   * 番剧库的分类栏：站点自己的分类，靠 utils/RuleCategories.ets 的预设接回来。
+   * 两种来源：网页分类（7sefun 番剧·热血、DM84 国漫/日漫、aafun、LMM）抓站点列表页；
+   * API 分类（giriGiriLove 的题材）换一个请求参数。没登记预设的站不出现这一行。
    */
   @Builder
   catBar() {
