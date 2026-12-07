@@ -92,9 +92,9 @@ struct SearchPage {
     return this.bgmMode ? F_HIST_BGM : F_HIST;
   }
 
-  /** 站点范围：番剧模式下只认番剧站，点播模式只认采集站 */
+  /** 站点范围：番剧模式只认番剧站，点播模式只认采集站（type9 不进点播链路） */
   private scope(): SiteCfg[] {
-    return this.bgmMode ? AppState.bgmSites() : AppState.usableSites();
+    return this.bgmMode ? AppState.bgmSites() : AppState.vodSites();
   }
 
   private scopeCur(): SiteCfg | null {
