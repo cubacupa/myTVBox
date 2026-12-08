@@ -1,4 +1,4 @@
-import { router } from '@kit.ArkUI';
+import { router, display } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { AppState } from '../utils/AppState';
 import { ConfigStore } from '../utils/ConfigStore';
@@ -31,6 +31,17 @@ const SORT_NEW: string = 'new';
 const SORT_SCORE: string = 'score';
 const SORT_KEY: string = 'indexSortMode';
 const SORT_ASC_KEY: string = 'indexSortAsc';
+
+/**
+ * 资源站浮层列表的最大高度。
+ *
+ * 以前写死 300，站一多就只露五六条，下面被截断又没有任何提示，用户以为列表就这些。
+ * 现在按屏幕剩余高度算：浮层顶在 y=88（顶栏下方），减去浮层上下内距、标题行、
+ * 底部说明和离屏幕底的 16 留白，剩下的全给列表。
+ */
+const SITE_POP_Y: number = 88;
+const SITE_POP_CHROME: number = 105;   // 上内距16 + 标题行26 + 下内距16 + 说明行25 + 底部留白22
+const SITE_LIST_MIN: number = 180;
 
 /** 统一的一页结果 */
 interface PageResult {
@@ -114,6 +125,10 @@ struct Index {
   @State siteName: string = '';
   @State siteKey: string = '';
   @State showSites: boolean = false;
+  /** 站点浮层里的列表是否已经滚到底（到底就不再压渐隐，免得最后一条看不清） */
+  @State siteAtEnd: boolean = true;
+  /** 屏幕高度(vp)：浮层列表按剩余空间定高，站多时能一直铺到屏幕底部 */
+  private winH: number = 720;
   @State sites: SiteCfg[] = [];
   @State filterGroups: FilterGroup[] = [];
   @State sels: FilterSel[] = [];
@@ -336,6 +351,11 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    try {
+      this.winH = this.getUIContext().px2vp(display.getDefaultDisplaySync().height);
+    } catch (e) {
+      this.winH = 720;
+    }
     const saved: string | undefined = AppStorage.get<string>(SORT_KEY);
     if (saved === SORT_SCORE || saved === SORT_NEW) {
       this.sortMode = saved;
@@ -1158,6 +1178,7 @@ struct Index {
       this.showFilter = true;
     } else if (id === 'sites') {
       this.showSites = true;
+      this.refreshSiteAtEnd();
     } else if (id === 'collect') {
       this.toggleCurrent();
     }
@@ -1201,6 +1222,23 @@ struct Index {
   }
 
   /**
+   * 展开浮层时先把「是否到底」估出来。
+   * onScrollIndex 在没滚动过的时候未必回调，等它就会先少一层渐隐提示；
+   * 条目高约 43（字号 15 + 上下各 11）、间隔 6，按这个估足够判断首屏装不装得下。
+   */
+  private refreshSiteAtEnd(): void {
+    const n: number = this.sites.length;
+    const content: number = n === 0 ? 0 : n * 43 + (n - 1) * 6;
+    this.siteAtEnd = content <= this.siteListMax();
+  }
+
+  /** 浮层列表的最大高度：屏幕高减去浮层顶部位置和它自己的固定部分 */
+  private siteListMax(): number {
+    const h: number = this.winH - SITE_POP_Y - SITE_POP_CHROME;
+    return h < SITE_LIST_MIN ? SITE_LIST_MIN : h;
+  }
+
+  /**
    * 顶栏的「资源站」下拉入口：直接显示当前站点名，右侧一个小三角。
    *
    * 为什么不放图标：站名本身就带表情图标（「🎬暴风资源」），再叠一个硬盘图标
@@ -1235,7 +1273,10 @@ struct Index {
     .onFocus(() => { this.focusId = 'sites'; })
     .onBlur(() => { this.clearHot('sites'); })
     .onHover((isHover: boolean) => { this.hoverId = isHover ? 'sites' : ''; })
-    .onClick(() => { this.showSites = !this.showSites; })
+    .onClick(() => {
+      this.showSites = !this.showSites;
+      this.refreshSiteAtEnd();
+    })
   }
 
   /** 一级分类 */
@@ -1647,46 +1688,65 @@ struct Index {
           .padding({ left: 4, right: 4 })
           .margin({ bottom: 9 })
 
-          List({ space: 6 }) {
-            ForEach(this.sites, (s: SiteCfg) => {
-              ListItem() {
-                Row() {
-                  Text(s.name)
-                    .fontSize(15)
-                    .fontColor(s.key === this.siteKey ? '#FFB37A' : '#DDDDE6')
-                    .layoutWeight(1)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .padding({ left: 14, right: 12, top: 11, bottom: 11 })
-                    .backgroundColor(s.key === this.siteKey ? '#22FF8A3D' : Color.Transparent)
-                    .borderRadius(11)
-                    .border({
-                      width: 1,
-                      color: s.key === this.siteKey ? '#73FF8A3D' : Color.Transparent
-                    })
-                    .focusable(true)
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                    .onHover((isHover: boolean) => { this.hoverId = isHover ? 'st_' + s.key : ''; })
-                    .onClick(() => { this.switchSite(s); })
-                  Text(this.mySiteLabel(s))
-                    .fontSize(11.5)
-                    .fontColor(this.inMySites(s.api) ? '#8FE09A' : '#FFB37A')
-                    .backgroundColor('#12FFFFFF')
-                    .padding({ left: 10, right: 10, top: 11, bottom: 11 })
-                    .borderRadius(11)
-                    .margin({ left: 6 })
-                    .focusable(true)
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-                    .onHover((isHover: boolean) => { this.hoverId = isHover ? 'cl_' + s.key : ''; })
-                    .onClick(() => { this.toggleMySite(s); })
+          Stack({ alignContent: Alignment.Bottom }) {
+            List({ space: 6 }) {
+              ForEach(this.sites, (s: SiteCfg) => {
+                ListItem() {
+                  Row() {
+                    Text(s.name)
+                      .fontSize(15)
+                      .fontColor(s.key === this.siteKey ? '#FFB37A' : '#DDDDE6')
+                      .layoutWeight(1)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .padding({ left: 14, right: 12, top: 11, bottom: 11 })
+                      .backgroundColor(s.key === this.siteKey ? '#22FF8A3D' : Color.Transparent)
+                      .borderRadius(11)
+                      .border({
+                        width: 1,
+                        color: s.key === this.siteKey ? '#73FF8A3D' : Color.Transparent
+                      })
+                      .focusable(true)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                      .onHover((isHover: boolean) => { this.hoverId = isHover ? 'st_' + s.key : ''; })
+                      .onClick(() => { this.switchSite(s); })
+                    Text(this.mySiteLabel(s))
+                      .fontSize(11.5)
+                      .fontColor(this.inMySites(s.api) ? '#8FE09A' : '#FFB37A')
+                      .backgroundColor('#12FFFFFF')
+                      .padding({ left: 10, right: 10, top: 11, bottom: 11 })
+                      .borderRadius(11)
+                      .margin({ left: 6 })
+                      .focusable(true)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                      .onHover((isHover: boolean) => { this.hoverId = isHover ? 'cl_' + s.key : ''; })
+                      .onClick(() => { this.toggleMySite(s); })
+                  }
+                  .width('100%')
                 }
+              }, (s: SiteCfg) => s.key + '_' + this.myRev)
+            }
+            .width('100%')
+            .scrollBar(BarState.Off)
+            .constraintSize({ maxHeight: this.siteListMax() })
+            .onScrollIndex((first: number, last: number) => {
+              this.siteAtEnd = last >= this.sites.length - 1;
+            })
+
+            // 站多到装不下时底部渐隐：最后一条一半清楚、一半淡出去，
+            // 一眼就能看出下面还有，不用去猜列表是不是就这些
+            if (!this.siteAtEnd) {
+              Column()
                 .width('100%')
-              }
-            }, (s: SiteCfg) => s.key + '_' + this.myRev)
+                .height(66)
+                .linearGradient({
+                  angle: 180,
+                  colors: [['#0014151C', 0.0], ['#CC14151C', 0.55], ['#FF14151C', 1.0]]
+                })
+                .hitTestBehavior(HitTestMode.None)
+            }
           }
           .width('100%')
-          .constraintSize({ maxHeight: 300 })
-          .scrollBar(BarState.Off)
 
           Text('点站名切换 · 右侧按钮把站收进 Default')
             .fontSize(10.5)
