@@ -49,6 +49,18 @@ const CHUNK_BYTES: number = 24 * 1024 * 1024;
 const TAIL_BYTES: number = 8 * 1024 * 1024;
 /** 缓存目录最多留几个文件 */
 const KEEP_FILES: number = 2;
+/**
+ * 大跨度跳转时，起跳点要往目标前面再退这么多。
+ * 播放器 seek 用的是 SEEK_PREV_SYNC（回退到前一个关键帧），4K 片源两个关键帧之间
+ * 可能有十几 MB；起跳点正好落在目标上就会读不到那个关键帧。
+ */
+const SEEK_MARGIN: number = 20 * 1024 * 1024;
+/**
+ * 跳转窗口在目标之后要盖住这么多：播放器 seek 落地后要预读十几秒，
+ * 4K 片源码率约 2MB/s，40MB ≈ 20 秒播放量，够预读 + 后台续填追上。
+ * 原来给 64MB，窗口总量 84MB，实测要等十几秒才起播；缩到 40MB 后总量 60MB。
+ */
+const JUMP_AHEAD: number = 40 * 1024 * 1024;
 /** 单块失败后的重试次数（CDN 限流时等窗口过去再要） */
 const CHUNK_RETRY: number = 4;
 
@@ -60,8 +72,12 @@ class PrefetchTask {
   tailLen: number = 0;
   /** 文件总字节数，0 表示还没问出来 */
   total: number = 0;
-  /** 从 0 开始连续下载到的位置；播放器 seek 到它之前的位置都不用等 */
+  /** 已连续下载到的位置（「可读区间」的上界）；跳转过之后不再是「从 0 起」 */
   done: number = 0;
+  /** 可读区间的下界：0 或上次跳转的起点。seek 落在 [floor, done] 里才是现成的 */
+  floor: number = 0;
+  /** 下载代次：跳转会 +1，让还在飞的顺序下载收尾时别写 done */
+  gen: number = 0;
   cancelled: boolean = false;
   fd: number = -1;
   failed: boolean = false;
@@ -165,7 +181,10 @@ export class LocalPrefetch {
       LocalPrefetch.task = null;
       throw new Error('hls playlist, not a video file');
     }
-    // MKV（EBML）没有 moov，尾部那块对它没用，别白下 8MB 还多等半分钟
+    // MKV（EBML）没有 moov，但它的 **Cues（时间索引）通常压在文件末尾**。
+    // 之前这里写着「MKV 尾块没用」，直接跳过——结果 4K MKV 的 Cues 从来没下过，
+    // 播放器读不到索引，大跨度 seek 只能线性扫描，一撞到未下载的零区就放弃回 0，
+    // 表现就是「跳几分钟跳不动 / 跳完从头开始播」。
     const matroska: boolean = LocalPrefetch.isMatroska(t);
     if (t.total <= 0) {
       // 服务器没给 Content-Range：这一块就是全部，或者根本不知道有多长
@@ -175,25 +194,6 @@ export class LocalPrefetch {
       // 按总长度把文件撑到位，播放器 stat 到的就是完整大小；
       // 未下载区域是全零，正常顺序播放永远到不了那里（下载比播放快得多）
       fs.writeSync(t.fd, new ArrayBuffer(1), { offset: t.total - 1 });
-    }
-
-    // 非 faststart 封装的 mp4 把 moov（容器索引）压在文件末尾：
-    // ftyp + free + 巨大 mdat + moov。只下头部的话播放器解析不出容器，
-    // 报 5400106 CONTAINER_ERR unsupport container format type（实测百度网盘片源）。
-    // 所以先把尾块拉下来。必须放在「撑文件」之后——撑文件写的是最后一个字节。
-    if (!matroska && t.total > TAIL_BYTES * 2) {
-      const tailStart: number = t.total - TAIL_BYTES;
-      const tailGot: number = await LocalPrefetch.pull(t, tailStart, TAIL_BYTES);
-      if (tailGot > 0) {
-        t.tailStart = tailStart;
-        t.tailLen = tailGot;
-        hilog.info(DOMAIN, TAG, 'tail ready at %{public}d (%{public}d bytes)',
-          tailStart, tailGot);
-        // hev1 → hvc1：某些播放器只认 hvc1，否则报 5400106 不支持的容器
-        LocalPrefetch.patchHevcTag(t);
-      } else {
-        hilog.warn(DOMAIN, TAG, 'tail chunk failed, moov may be missing');
-      }
     }
 
     // 首块剩下的部分分趟拉，进度条才有东西可显示
@@ -212,6 +212,27 @@ export class LocalPrefetch {
       LocalPrefetch.closeFd(t);
       throw new Error('cancelled');
     }
+
+    // 尾块放在首块之后：mp4 的 moov、MKV 的 Cues 都在文件末尾，
+    // 不下这块的话 mp4 报 5400106 CONTAINER_ERR，MKV 则是 seek 跳不动、跳完回 0。
+    // 但要放在起播之后——慢速网盘上 8MB 能等半分钟，不能让它拖住起播。
+    if (t.total > TAIL_BYTES * 2) {
+      const tailStart: number = t.total - TAIL_BYTES;
+      const tailGot: number = await LocalPrefetch.pull(t, tailStart, TAIL_BYTES);
+      if (tailGot > 0) {
+        t.tailStart = tailStart;
+        t.tailLen = tailGot;
+        hilog.info(DOMAIN, TAG, 'tail ready at %{public}d (%{public}d bytes, %{public}s)',
+          tailStart, tailGot, matroska ? 'cues' : 'moov');
+        // hev1 → hvc1：某些播放器只认 hvc1，否则报 5400106 不支持的容器
+        if (!matroska) {
+          LocalPrefetch.patchHevcTag(t);
+        }
+      } else {
+        hilog.warn(DOMAIN, TAG, 'tail chunk failed, index may be missing');
+      }
+    }
+
     if (first <= 0) {
       LocalPrefetch.closeFd(t);
       throw new Error('first chunk failed');
@@ -244,26 +265,78 @@ export class LocalPrefetch {
     return LocalPrefetch.task !== null && !LocalPrefetch.task.cancelled;
   }
 
-  /**
-   * 等到 pos 之前的字节都落地。播放器要跳到还没下载的位置时先等一会儿，
-   * 否则读到全零区域会直接报解码错误。
-   */
-  static async waitByte(pos: number, timeoutMs: number): Promise<boolean> {
+  /** pos 这一段是不是已经落地了（落在可读区间里就 true） */
+  static covers(pos: number): boolean {
     const t: PrefetchTask | null = LocalPrefetch.task;
-    if (t === null) {
+    if (t === null || t.total <= 0) {
       return true;
     }
-    // 尾块是单独先下好的：seek 到文件末尾那段不需要等顺序下载追上
     if (t.tailStart > 0 && pos >= t.tailStart) {
       return true;
     }
-    const t0: number = Date.now();
-    while (t.done < pos && !t.cancelled && !t.failed && Date.now() - t0 < timeoutMs) {
-      await new Promise<void>((r: () => void) => {
-        setTimeout(r, 120);
-      });
+    return pos >= t.floor && pos <= t.done;
+  }
+
+  /**
+   * 跳到还没下载的位置。
+   *
+   * 顺序预取是从 0 往后填的，跳到一分钟以外根本追不上——等顺序下载追到目标
+   * 要几分钟，等于「跳不动」。这里改成：放弃当前顺序进度，直接对目标偏移发
+   * Range 请求，把「目标前 SEEK_MARGIN + 目标后 JUMP_AHEAD」这一窗拉下来，
+   * 然后从窗口尾部继续顺序填。文件是稀疏的，中间没下的那段就是个洞，
+   * 用户往回跳时再跳一次填上就行。
+   *
+   * 返回 true 表示窗口已落地，可以放心 seek。
+   */
+  static async jumpTo(byte: number): Promise<boolean> {
+    const t: PrefetchTask | null = LocalPrefetch.task;
+    if (t === null || t.cancelled || t.total <= 0) {
+      return false;
     }
-    return t.done >= pos || t.cancelled;
+    const target: number = Math.max(0, Math.min(byte, t.total - 1));
+    if (LocalPrefetch.covers(target)) {
+      return true;
+    }
+    const start: number = Math.max(0, target - SEEK_MARGIN);
+    const end: number = Math.min(t.total, target + JUMP_AHEAD);
+    // 让还在飞的顺序下载收尾后自己退出，别再改 done
+    t.gen++;
+    const gen: number = t.gen;
+    if (t.fd < 0) {
+      try {
+        t.fd = fs.openSync(t.path, fs.OpenMode.READ_WRITE).fd;
+      } catch (e) {
+        hilog.error(DOMAIN, TAG, 'jump open failed: %{public}s', (e as Error).message);
+        return false;
+      }
+    }
+    hilog.info(DOMAIN, TAG, 'jump to %{public}d (window %{public}d-%{public}d)',
+      target, start, end);
+    let got: number = 0;
+    while (start + got < end && !t.cancelled && gen === t.gen) {
+      const want: number = Math.min(CHUNK_BYTES, end - start - got);
+      const g: number = await LocalPrefetch.pull(t, start + got, want);
+      if (gen !== t.gen) {
+        // 又被别的跳转接管了，这一窗作废
+        return false;
+      }
+      if (g <= 0) {
+        break;
+      }
+      got += g;
+      hilog.info(DOMAIN, TAG, 'jump filled %{public}d / %{public}d', start + got, end);
+    }
+    if (got <= 0) {
+      hilog.error(DOMAIN, TAG, 'jump window failed at %{public}d', start);
+      return false;
+    }
+    t.floor = start;
+    t.done = start + got;
+    // 窗口够了就先播，剩下的从窗口尾部接着顺序填
+    LocalPrefetch.rest(t).catch((e: Error) => {
+      hilog.warn(DOMAIN, TAG, 'background fill stopped: %{public}s', e.message);
+    });
+    return true;
   }
 
   static cancel(): void {
@@ -293,11 +366,19 @@ export class LocalPrefetch {
     // 尾块已经单独下好（t.tailStart 之后），中间的正文只需填到 tailStart 就够；
     // 再填一遍尾块既费流量，还会把改好的 hvc1 tag 覆盖回去。
     const fillEnd: number = t.tailStart > 0 ? t.tailStart : t.total;
+    // 跳转会 +gen：这一轮在飞的那次请求回来时不能再改 done（那一片已经不是它的了）
+    const gen: number = t.gen;
     let guard: number = 0;
     while (!t.cancelled && t.done < fillEnd && guard < 400) {
+      if (gen !== t.gen) {
+        return;
+      }
       guard++;
       const want: number = Math.min(CHUNK_BYTES, fillEnd - t.done);
       const got: number = await LocalPrefetch.pull(t, t.done, want);
+      if (gen !== t.gen) {
+        return;
+      }
       if (t.cancelled) {
         break;
       }
@@ -308,12 +389,17 @@ export class LocalPrefetch {
       t.done += got;
       hilog.info(DOMAIN, TAG, 'filled %{public}d / %{public}d', t.done, t.total);
     }
-    if (t.tailStart > 0) {
+    if (gen !== t.gen) {
+      return;
+    }
+    if (t.tailStart > 0 && t.done >= fillEnd) {
       // 尾块已有数据：done 直接算到文件末尾，seek 到尾部的判断才不会误等
       t.done = t.total;
     }
     LocalPrefetch.closeFd(t);
-    if (t.done >= t.total) {
+    // 跳转过的文件中间有洞（[0, floor) 没下），别盖「已下完」的章，
+    // 否则下次进来直接读这份稀疏文件，片头全是零
+    if (t.done >= t.total && t.floor <= 0) {
       hilog.info(DOMAIN, TAG, 'prefetch complete');
       LocalPrefetch.markDone(t);
       LocalPrefetch.prune(t.path, KEEP_FILES);

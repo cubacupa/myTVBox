@@ -69,11 +69,44 @@ const LIVE_RECOVER_MAX: number = 3;
  * 夸克云端转码出来的 mov_text 字幕带着 `<font size="20">` 这类 HTML 标签，
  * 原样贴到 Text 里会把标签当正文显示出来；ASS 转出来的则是 `{\an8}` 这种覆盖块。
  */
+/**
+ * 部分片源引擎把 ASS 的整行原样塞进 text：
+ *   1985,0,Default,,0,0,0,,微博：4K影视汇
+ *   （Layer,?,Style,Name,MarginL,MarginR,MarginV,Effect,正文）
+ * 不剥掉这串字段，画面上就会顶着「1985,0,Default,,0,0,0,,」。
+ * 判据：整行以数字开头、逗号够多、且前缀全是 ASCII 字段名/数字——
+ * 避免把正常台词里的逗号当字段切了。
+ */
+function stripSubPrefix(t: string): string {
+  const head = /^\s*\d+\s*,/.test(t);
+  if (!head) {
+    return t;
+  }
+  const cut: number = t.lastIndexOf(',,');
+  if (cut > 0 && cut < 120) {
+    const prefix: string = t.substring(0, cut);
+    if (/^[\x20-\x7E]*$/.test(prefix)) {   // 前缀必须全是 ASCII，否则是正文
+      return t.substring(cut + 2);
+    }
+  }
+  // 没有空字段（Effect 非空）的严格 ASS 行：正文在第 9 个逗号之后
+  let n: number = 0;
+  for (let i = 0; i < t.length && i < 200; i++) {
+    if (t.charAt(i) === ',') {
+      n++;
+      if (n === 9) {
+        return t.substring(i + 1);
+      }
+    }
+  }
+  return t;
+}
+
 function cleanSub(t: string): string {
   if (!t || t.length === 0) {
     return '';
   }
-  let s: string = t;
+  let s: string = stripSubPrefix(t);
   s = s.replace(/\{[^}]*\}/g, '');        // ASS/SSA 覆盖块 {\an8} {\pos(x,y)}
   s = s.replace(/<[^>]*>/g, '');          // <font size="20"> <i> <c.yellow> </font>
   s = s.replace(/\\N/g, '\n');            // ASS 换行
@@ -229,6 +262,16 @@ struct Player {
   /** 预取到本地的文件：路径与文件句柄（播放器要用 fdSrc 播它） */
   private localPath: string = '';
   private localFd: number = -1;
+  /** 轨道表报出的、本机解不了的音轨编码（如 E-AC3）；空 = 能正常出声 */
+  private audioDeadCode: string = '';
+  /** 进度条在窗口里的左上角 x（vp）：纠正某些机型把 click 坐标给成全局/物理像素 */
+  private barGlobalX: number = 0;
+  /**
+   * 大跨度跳转后待落的目标（ms）。新实例要**先正常起播、进入 playing** 再 seek：
+   * prepared/paused 状态下大跨度 seek 会被播放器整个丢掉（实测 target 5672s，
+   * 落点还是 6.7s，等于没跳），而 playing 状态下同一目标 0.5s 内就落地。
+   */
+  private pendingJumpMs: number = -1;
   private inited: boolean = false;
   private prepareCalled: boolean = false;
   /**
@@ -489,6 +532,7 @@ struct Player {
         });
       this.fetchPct = -1;
       hilog.info(DOMAIN, TAG, 'prefetch ready: %{public}s', path);
+      this.detectDeadAudio(path);
       return path;
     } catch (e) {
       this.fetchPct = -1;
@@ -496,6 +540,41 @@ struct Player {
         (e as Error).message);
       return url;
     }
+  }
+
+  /**
+   * 预取完成后先看一眼音轨编码：MKV 的音轨是 AC3/E-AC3/DTS/TrueHD 时系统解不出来，
+   * 只有画面没声音。轨道表（getTrackDescription）有时干脆不报音轨，
+   * 所以这里按容器自己读一遍，早一点把提示挂出来。
+   *
+   * 注：不做转封装也不再另开一路解码（两条时间轴实测必然不同步、爆音），
+   * 这类片就是「有画面、无声」，给提示让用户换 1080p 版本。
+   */
+  private detectDeadAudio(path: string): void {
+    if (this.isLive) {
+      return;
+    }
+    let dead: string = '';
+    try {
+      const meta: MkvTrack[] = MkvTracks.read(path);
+      for (let i = 0; i < meta.length; i++) {
+        if (meta[i].type === 2) {
+          const d: string = this.audioDead(meta[i].codec);
+          if (d.length > 0) {
+            dead = d;
+            break;
+          }
+        }
+      }
+    } catch (e) {
+      return;
+    }
+    if (dead.length === 0) {
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'audio dead by container: %{public}s', dead);
+    this.audioDeadCode = dead;
+    this.showAudioWarn(dead);
   }
 
   private async initPlayer(url: string): Promise<void> {
@@ -552,6 +631,12 @@ struct Player {
           this.playStartedTs = Date.now();
           this.clearWatchdog();
           this.rememberLine();
+          // 跳转排队到这里才落：prepared/paused 状态下 seek 会被静默丢掉
+          if (this.pendingJumpMs >= 0) {
+            const jumpTo: number = this.pendingJumpMs;
+            this.pendingJumpMs = -1;
+            this.doSeek(jumpTo);
+          }
           if (this.pendingNote.length > 0) {
             this.showTip(this.pendingNote);
             this.pendingNote = '';
@@ -560,6 +645,7 @@ struct Player {
           || state === 'stopped' || state === 'idle') {
           // 由播放器自己转的状态（片尾结束、系统打断）也要同步，否则按钮文字会错
           this.isPlaying = false;
+          this.closePauseAudio();
           if (state === 'completed') {
             this.onCompleted();
           }
@@ -902,9 +988,12 @@ struct Player {
     hilog.info(DOMAIN, TAG, 'tracks: %{public}d sub / %{public}d aud, cur=%{public}d/%{public}d',
       subs.length, auds.length, this.curSub, this.curAud);
     if (auds.length > 0 && !audOk && audDead.length > 0) {
+      // 记下编码，提示里要写清楚是哪一种
       hilog.info(DOMAIN, TAG, 'audio dead: %{public}s', audDead);
+      this.audioDeadCode = audDead;
       this.showAudioWarn(audDead);
     } else {
+      this.audioDeadCode = '';
       this.clearAudioWarn();
     }
   }
@@ -931,14 +1020,12 @@ struct Player {
   }
 
   private showAudioWarn(codec: string): void {
+    // 这类片从头到尾都不会有声，提示一直挂着；换片/换线路时由 clearAudioWarn 收掉
     this.audioWarn = '此版本音轨是 ' + codec + '，本机放不出声，可换 1080p 版本';
     if (this.audioWarnTimer !== -1) {
       clearTimeout(this.audioWarnTimer);
-    }
-    this.audioWarnTimer = setTimeout(() => {
       this.audioWarnTimer = -1;
-      this.audioWarn = '';
-    }, 15000) as number;
+    }
   }
 
   private clearAudioWarn(): void {
@@ -1323,6 +1410,12 @@ struct Player {
       this.recoverLiveStall(t);
       return;
     }
+    if (this.pendingJumpMs >= 0 || this.pendingSeek) {
+      // 跳转窗口下载期间画面停住、后面还是零洞，播放器可能把「读不动」当成播完；
+      // 这时候绝不能当成真的播完去切下一集
+      hilog.info(DOMAIN, TAG, 'completed ignored during jump');
+      return;
+    }
     if (this.completedFired) {
       return;                 // 本集只认一次：兜底轮询会反复进来
     }
@@ -1430,6 +1523,7 @@ struct Player {
     this.curAud = -1;
     // 新实例是否还有字幕要重新观察；用户开/关的意愿（subOn）保留
     this.subSeen = false;
+    this.audioDeadCode = '';
     this.menuOn = false;
     this.menuMode = '';
     this.menuHover = '';
@@ -1680,7 +1774,7 @@ struct Player {
       if (this.player) {
         try {
           this.curTime = this.player.currentTime;
-          const d = this.player.duration;
+          const d: number = this.player.duration;
           if (d > 0) {
             this.durTime = d;
           }
@@ -1801,27 +1895,29 @@ struct Player {
     }
     this.started = true;
     const resume: number = this.savedProgress;
+    hilog.info(DOMAIN, TAG, 'tryPlay resume=%{public}d dur=%{public}d', resume, this.durTime);
     const canResume: boolean = !this.isLive && resume > 0 && resume < this.durTime - 3000;
     const resumeByte: number = canResume ? this.byteOf(resume) : 0;
-    if (canResume && resumeByte <= LocalPrefetch.readyByte()) {
-      try {
-        this.player.seek(resume, media.SeekMode.SEEK_PREV_SYNC);
-        this.curTime = resume;
-        // 续播起跳同样要重新拉流；且 curTime 已被设成正值，
-        // 绕过了上面 curTime <= 0 的起播预缓冲过滤，必须靠这里豁免
-        this.markUserSeek();
-      } catch (e) {
-        // seek 失败则从头播
-      }
+    // 注意：prepared 状态下 seek 会被播放器整个吞掉（实测位置仍是 0），
+    // 只能等进了 playing 再落。所以这里只把它排进队列。
+    if (canResume && LocalPrefetch.covers(resumeByte)) {
+      this.curTime = resume;
+      this.markUserSeek();
+      this.queueJump(resume);
     } else if (canResume && LocalPrefetch.isActive()) {
-      // 续播位置还没轮到下载：先从头放，缓存追上再跳过去，别让播放器读空区
-      LocalPrefetch.waitByte(resumeByte, 120000).then(() => {
-        if (LocalPrefetch.readyByte() >= resumeByte) {
+      // 续播位置还没轮到下载：先从头放着，同时直接把那一段拉下来，落地了再跳
+      LocalPrefetch.jumpTo(resumeByte).then((ok: boolean) => {
+        if (ok) {
+          this.queueJump(resume);
+        } else {
           this.seekCached(resume);
         }
       });
     }
     this.player.play().then(() => {
+      hilog.info(DOMAIN, TAG, 'play ok, state=%{public}s cur=%{public}d',
+        this.player === null ? '?' : this.player.state,
+        this.player === null ? -1 : this.player.currentTime);
       this.isPlaying = true;
       this.connecting = false;
       this.clearWatchdog();
@@ -1872,7 +1968,7 @@ struct Player {
     }
   }
 
-  private showTip(t: string): void {
+  private showTip(t: string, ms: number = 2500): void {
     this.tipText = t;
     if (this.tipTimer !== -1) {
       clearTimeout(this.tipTimer);
@@ -1880,7 +1976,16 @@ struct Player {
     this.tipTimer = setTimeout(() => {
       this.tipTimer = -1;
       this.tipText = '';
-    }, 2500) as number;
+    }, ms) as number;
+  }
+
+  /** 收起提示（跳转这种长流程要自己收回，别等超时） */
+  private clearTip(): void {
+    if (this.tipTimer !== -1) {
+      clearTimeout(this.tipTimer);
+      this.tipTimer = -1;
+    }
+    this.tipText = '';
   }
 
   // ---------------- 播放控制 ----------------
@@ -1897,6 +2002,7 @@ struct Player {
     if (this.isPlaying) {
       this.player.pause();
       this.isPlaying = false;
+      this.closePauseAudio();
       this.clearHide();
       this.uiVisible = true; // 暂停时保持控制栏可见，方便看清状态
       this.showTip('已暂停');
@@ -1907,6 +2013,15 @@ struct Player {
         this.scheduleHide();
       }).catch(() => {});
     }
+  }
+
+  /**
+   * 暂停收尾。
+   *
+   * 音画来自同一个播放器实例，暂停播放器就够；留着这个入口是因为
+   * 多处状态变化都在调它。
+   */
+  private closePauseAudio(): void {
   }
 
   /**
@@ -1947,7 +2062,7 @@ struct Player {
    *   1) 控制条隐藏时，点画面（含底部这块）的语义是「唤回控制条」，不能误跳；
    *   2) 这次点击必须标记成"按钮点击"，否则冒泡到 onScreenTap 会把刚跳完的控制条收起来。
    */
-  private onBarTap(x: number): void {
+  private onBarTap(rawX: number): void {
     if (!this.uiVisible || this.isLive) {
       return;
     }
@@ -1955,8 +2070,22 @@ struct Player {
     if (now - this.lastBarTapTs < 350) {
       return;
     }
-    // 个别机型 touch/mouse 给的是窗口坐标，明显越界时不跳，留给后面的 click 处理
-    if (x < 0 || (this.barWidth > 0 && x > this.barWidth + 4)) {
+    // 机型差异：click 给组件内局部坐标（vp），touch/mouse 有的给窗口坐标，
+    // 还有的给物理像素。这里统一折成「相对进度条左端的 vp」再算比例，
+    // 否则越界就直接 return —— 表现就是「点进度条完全没反应」。
+    let x: number = rawX;
+    const limit: number = this.barWidth + 4;
+    if (this.barWidth > 0 && (x < -4 || x > limit)) {
+      const globalTry: number = x - this.barGlobalX;
+      if (globalTry >= -4 && globalTry <= limit) {
+        x = globalTry;                       // 窗口坐标（vp）
+      } else {
+        x = px2vp(x) - this.barGlobalX;      // 物理像素
+      }
+    }
+    hilog.info(DOMAIN, TAG, 'bar tap raw=%{public}s w=%{public}s gx=%{public}s local=%{public}s',
+      rawX.toFixed(1), this.barWidth.toFixed(1), this.barGlobalX.toFixed(1), x.toFixed(1));
+    if (x < -4 || (this.barWidth > 0 && x > limit)) {
       return;
     }
     this.lastBarTapTs = now;
@@ -1972,10 +2101,15 @@ struct Player {
     } else if (ratio > 1) {
       ratio = 1;
     }
+    hilog.info(DOMAIN, TAG, 'bar ratio %{public}s (raw %{public}s w %{public}s gx %{public}s local %{public}s)',
+      ratio.toFixed(3), rawX.toFixed(1), this.barWidth.toFixed(1),
+      this.barGlobalX.toFixed(1), x.toFixed(1));
     // 留 1 秒余量，别让点到最右端时立刻触发播放结束
     const t: number = Math.floor(ratio * Math.max(this.durTime - 1000, 0));
-    this.seekCached(t);
-    this.showTip('跳转至 ' + this.fmt(t));
+    // 没落地的那段走「正在取这一段…」流程，别让这句把提示顶掉
+    if (this.seekCached(t)) {
+      this.showTip('跳转至 ' + this.fmt(t));
+    }
     if (this.uiVisible) {
       this.scheduleHide();
     }
@@ -2086,43 +2220,84 @@ struct Player {
   }
 
   /**
-   * 本地缓存还没下到这一段时，先等下载追上再跳。
+   * 跳转前先保证「那一段已经落地」。
    *
    * 播放器读的是本地文件，未下载区域是全零——直接 seek 过去会被当成坏码流，
-   * 报的正是「stream is unsupported」。所以跳转一律先问一句：这段落地了没有。
+   * 报的正是「stream is unsupported」。已落地的区间直接用；没落地的，
+   * 不再干等顺序下载追上来（跳几分钟要等几分钟，等于跳不动），
+   * 而是让预取直接对目标偏移发 Range 请求把那一窗拉下来。
    */
-  private seekCached(t: number): void {
+  private seekCached(t: number): boolean {
     if (!this.player || this.isLive) {
-      return;
+      return false;
     }
     const total: number = LocalPrefetch.totalByte();
-    const ready: number = LocalPrefetch.readyByte();
     if (!LocalPrefetch.isActive() || total <= 0 || this.durTime <= 0) {
       this.doSeek(t);
-      return;
+      return true;
     }
     const byte: number = Math.floor(t / this.durTime * total);
-    if (byte <= ready) {
+    if (LocalPrefetch.covers(byte)) {
       this.doSeek(t);
-      return;
+      return true;
     }
     if (this.pendingSeek) {
-      return;
+      return false;
     }
     this.pendingSeek = true;
-    this.showTip('正在缓存这一段…');
-    LocalPrefetch.waitByte(byte, 120000).then(() => {
+    // 这一窗要下十几秒。旧位置继续播的话，播放器很快就会读到「还没下载」的零区：
+    // 画面冻在最后一帧、声音却还在走，等下载追上才「突然跳过去」。
+    // 所以先停住画面和声音，窗口落地后再在新位置重新起。
+    this.player.pause().catch(() => {});
+    this.isPlaying = false;
+    this.showTip('正在取这一段…', 60000);
+    const target: number = this.clampSeek(t);
+    LocalPrefetch.jumpTo(byte).then((ok: boolean) => {
       this.pendingSeek = false;
-      const nowReady: number = LocalPrefetch.readyByte();
-      if (nowReady >= byte) {
-        this.doSeek(t);
+      this.clearTip();
+      let at: number = target;
+      if (!ok) {
+        // 那一窗没拉下来（限流/地址过期）：退到已经落地的地方，别让播放器读空区
+        at = this.clampSeek(this.durTime * LocalPrefetch.readyByte() / total - 5);
+        this.showTip('这一段取不到，先播到能放的位置');
+      }
+      // **不重建播放器**：实测同一实例 seek 稳定落地（0.5s），
+      // 而新建实例后 seek 会被吞掉（落点回 0）。paused 状态下 seek 也不生效，
+      // 所以先恢复播放，让 stateChange 的 playing 分支去落 seek。
+      const p: media.AVPlayer | null = this.player;
+      if (p === null) {
         return;
       }
-      // 等不上了：退到已经落地的地方，别让播放器去读空区
-      const at: number = this.durTime * nowReady / total;
-      this.showTip('这一段还没缓存完，先播到能放的位置');
-      this.doSeek(this.clampSeek(at - 5));
+      this.queueJump(at);
+      this.isPlaying = true;
+      p.play().catch(() => {
+        this.pendingJumpMs = -1;
+        this.doSeek(at);
+      });
     });
+    return false;
+  }
+
+  /**
+   * 排队一次跳转：**只有在 playing 状态 seek 才落得下去**。
+   * prepared / paused 状态下播放器会把 seek 静默丢掉（实测 currentTime 仍是 0），
+   * 所以统一走这里：正在播就立刻落，否则留给 stateChange 的 playing 分支。
+   */
+  private queueJump(targetMs: number): void {
+    const p: media.AVPlayer | null = this.player;
+    if (p !== null) {
+      let st: string = '';
+      try {
+        st = p.state;
+      } catch (e) {
+        st = '';
+      }
+      if (st === 'playing') {
+        this.doSeek(targetMs);
+        return;
+      }
+    }
+    this.pendingJumpMs = targetMs;
   }
 
   /** 真正落 seek 的唯一出口：顺带把 curTime 与缓冲豁免一起更新 */
@@ -2133,9 +2308,25 @@ struct Player {
       return;
     }
     try {
+      const state: string = p.state;
+      hilog.info(DOMAIN, TAG, 'seek req %{public}d (byte %{public}d, state %{public}s)',
+        target, this.byteOf(target), state);
+      // 这版 SDK 的 seek 返回 void（不是 Promise），只能靠下面的探针确认有没有落地
       p.seek(target, media.SeekMode.SEEK_PREV_SYNC);
       this.curTime = target;
       this.markUserSeek();
+      // 探针：跳完 2s / 8s 各看一眼位置，确认真的落地了而不是「冻住等很久」
+      const probe = (ms: number) => {
+        setTimeout(() => {
+          if (p !== this.player) {
+            return;
+          }
+          hilog.info(DOMAIN, TAG, 'seek probe +%{public}dms: %{public}d %{public}s',
+            ms, p.currentTime, p.state);
+        }, ms);
+      };
+      probe(2000);
+      probe(8000);
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'seek failed: %{public}s', (e as Error).message);
       this.showTip('跳转失败，可换条线路再试');
@@ -2143,8 +2334,7 @@ struct Player {
   }
 
   /** 时间点换算成文件字节位置（按平均码率估，只用于判断「这段下到了没有」） */
-  private byteOf(sec: number): number {
-    const total: number = LocalPrefetch.totalByte();
+  private byteOf(sec: number): number {    const total: number = LocalPrefetch.totalByte();
     if (total <= 0 || this.durTime <= 0) {
       return 0;
     }
@@ -2758,6 +2948,10 @@ struct Player {
                 if (w > 0) {
                   this.barWidth = w;
                 }
+                const gx: number = Number(area.globalPosition.x);
+                if (!Number.isNaN(gx)) {
+                  this.barGlobalX = gx;
+                }
               })
               .onClick((ev: ClickEvent) => {
                 this.onBarTap(ev.x);
@@ -2941,7 +3135,8 @@ struct Player {
             .fontColor('#FFFFFF')
             .fontWeight(FontWeight.Medium)
             .textAlign(TextAlign.Center)
-            .maxLines(1)
+            // 双行字幕（ASS 的 \N）以前被 maxLines(1) 截掉，末尾还会补一个省略号
+            .maxLines(3)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .lineHeight(44)
             .padding({ left: 18, right: 18, top: 6, bottom: 8 })
