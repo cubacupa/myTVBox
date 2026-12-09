@@ -298,6 +298,23 @@ struct Player {
    * 落点还是 6.7s，等于没跳），而 playing 状态下同一目标 0.5s 内就落地。
    */
   private pendingJumpMs: number = -1;
+  /**
+   * 用户想要的状态（意图），和引擎实际 state 分开。
+   * play()/pause() 都是异步的，连续快速点会有竞态：play 还没回来就点了暂停，
+   * play().then 随后把 isPlaying 又设回 true，界面显示暂停但实际还在播。
+   * 所有异步回调落地前都要先看这个意图；playing 状态里发现意图是暂停就强制拉回。
+   */
+  private wantPlaying: boolean = true;
+  /** 内部主动暂停（取预取窗口）的豁免截止时间：这段时间 paused 回调不自动恢复 */
+  private internalPauseUntilTs: number = 0;
+  /** enforcePause 防重入：连续两次回拉不能同时打 pause() */
+  private pauseEnforceInFlight: boolean = false;
+  /**
+   * 待生效的倍速/音量。prepared 之前 setSpeed/setVolume 会抛 5400102，
+   * 先记下来，等 prepared 状态里一次性落地。
+   */
+  private pendingSpeed: number = -1;
+  private pendingVolume: number = -1;
   private inited: boolean = false;
   private prepareCalled: boolean = false;
   /**
@@ -350,6 +367,12 @@ struct Player {
   private firstStallTs: number = 0;
   /** 本次播放缓存水位的峰值(ms)：用来判断 20 秒水箱到底蓄起来过没有 */
   private cachePeak: number = 0;
+  /**
+   * 已经缓冲到的绝对位置(ms)，画在进度条底层当灰条。
+   * CACHED_DURATION 报的是「从当前位置还能播多久」，BUFFERING_PERCENT 报百分比，
+   * 两种都折算成绝对位置取大值；没收到就退回 curTime（不画超出播放头的灰条）。
+   */
+  @State bufferedMs: number = 0;
   /** 同一次卡顿会被拆成多个 BUFFERING_START，1.5s 内只算一次 */
   private lastStallTs: number = 0;
   /** 主动 seek 引起的预期缓冲，豁免到这个时刻为止（见 markUserSeek） */
@@ -643,6 +666,23 @@ struct Player {
           } catch (e) {
             this.durTime = 0;
           }
+          // 提前设的倍速/音量到这里才落地：prepared 之前调会抛 5400102
+          if (this.pendingSpeed > 0) {
+            const idx: number = SPEEDS.indexOf(this.pendingSpeed);
+            if (idx >= 0) {
+              this.speedIdx = idx;
+              this.applySpeed();
+            }
+            this.pendingSpeed = -1;
+          }
+          if (this.pendingVolume >= 0) {
+            try {
+              p.setVolume(this.pendingVolume);
+            } catch (e) {
+              hilog.warn(DOMAIN, TAG, 'pending volume failed: %{public}s', (e as Error).message);
+            }
+            this.pendingVolume = -1;
+          }
           this.applyScaleMode();
           // 外挂字幕必须在 fdSrc 设好之后挂，prepared 是最早的稳妥时机
           this.autoAttachSub();
@@ -650,6 +690,12 @@ struct Player {
           this.loadTracks(p, g);
           this.tryPlay();
         } else if (state === 'playing') {
+          // 用户已经点了暂停，但 pause() 还在异步路上、引擎先一步进了 playing：
+          // 立刻把它拉回暂停，否则画面在播、界面却显示暂停。
+          if (!this.wantPlaying) {
+            this.enforcePause(g);
+            return;
+          }
           this.errMsg = '';
           this.isPlaying = true;
           this.connecting = false;
@@ -670,7 +716,24 @@ struct Player {
             this.showTip(this.pendingNote);
             this.pendingNote = '';
           }
-        } else if (state === 'paused' || state === 'completed'
+        } else if (state === 'paused') {
+          // 引擎进了 paused，但用户其实想播（pause() 是系统/别人打的，或
+          // 早先那次异步 pause 落了地而用户随后又点了播放）——恢复意图
+          const internalPause: boolean = Date.now() < this.internalPauseUntilTs;
+          if (internalPause) {
+            this.internalPauseUntilTs = 0;
+          }
+          if (this.wantPlaying && !internalPause && g === this.gen) {
+            try {
+              p.play().catch(() => {});
+              return;
+            } catch (e) {
+              // 落不下去就按普通暂停处理
+            }
+          }
+          this.isPlaying = false;
+          this.closePauseAudio();
+        } else if (state === 'completed'
           || state === 'stopped' || state === 'idle') {
           // 由播放器自己转的状态（片尾结束、系统打断）也要同步，否则按钮文字会错
           this.isPlaying = false;
@@ -819,9 +882,21 @@ struct Player {
               hilog.info(DOMAIN, TAG, 'buffer peak: %{public}dms', value);
             }
           }
+          // value 是从当前位置起还能播多久，换算成绝对位置画灰条
+          if (value > 0) {
+            this.bufferedMs = Math.max(this.bufferedMs, this.curTime + value);
+          }
           if (value < 3000) {
             // 剩余可播时长不足 3 秒，快见底了
             hilog.info(DOMAIN, TAG, 'buffer low: %{public}dms', value);
+          }
+        } else if (type === media.BufferingInfoType.BUFFERING_PERCENT) {
+          // CACHED_DURATION 不是所有片源都报（HLS 常只给百分比），
+          // 这里按 duration 折算成绝对位置，两种方式取大值
+          const pct: number = Math.min(100, Math.max(0, value));
+          if (this.durTime > 0) {
+            this.bufferedMs = Math.max(this.bufferedMs,
+              Math.floor(this.durTime * pct / 100));
           }
         }
       });
@@ -1485,7 +1560,7 @@ struct Player {
    * 所以除了尽力 deselect，还会把 curSub 置 -1 —— subtitleUpdate 那里会直接丢弃，
    * 界面上的字幕一定消失。
    */
-  private pickTrack(isSub: boolean, idx: number, label: string): void {
+  private async pickTrack(isSub: boolean, idx: number, label: string): Promise<void> {
     this.lastBtnTapTs = Date.now();
     this.menuOn = false;
     this.menuMode = '';
@@ -1500,34 +1575,49 @@ struct Player {
       this.setSubOn(!this.subOn);
       return;
     }
-    let pr: Promise<void> | null = null;
+    const g: number = this.gen;
     try {
-      pr = p.selectTrack(idx);
+      const pr: Promise<void> | null = p.selectTrack(idx);
+      if (pr !== null) {
+        await pr;
+      }
     } catch (e) {
-      hilog.error(DOMAIN, TAG, 'selectTrack %{public}d threw: %{public}s',
-        idx, (e as Error).message);
+      const be: BusinessError = e as BusinessError;
+      hilog.error(DOMAIN, TAG, 'selectTrack %{public}d failed: %{public}s / %{public}d',
+        idx, be.message, be.code);
+      this.showTip('这条轨道切不过去（' + be.code + '）');
+      return;
+    }
+    if (g !== this.gen) {
+      return;
+    }
+    // promise 成功不代表真的切了：这台设备上就出现过 selectTrack 返回成功、
+    // 但当前轨纹丝不动的情况。回读一次选中列表确认，没生效就别骗用户。
+    let selected: number[] = [];
+    try {
+      selected = await p.getSelectedTracks();
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'getSelectedTracks failed: %{public}s', (e as Error).message);
+    }
+    if (g !== this.gen) {
+      return;
+    }
+    if (selected.indexOf(idx) < 0) {
+      hilog.warn(DOMAIN, TAG, 'selectTrack %{public}d lied: selected=[%{public}s]',
+        idx, selected.join(','));
       this.showTip('这条轨道切不过去');
       return;
     }
-    if (pr === null) {
-      return;
+    if (isSub) {
+      this.curSub = idx;
+      this.subOn = true;
+      this.subText = '';
+      this.showTip('字幕：' + label);
+    } else {
+      this.curAud = idx;
+      this.showTip('音轨：' + label);
     }
-    pr.then(() => {
-      if (isSub) {
-        this.curSub = idx;
-        this.subOn = true;
-        this.subText = '';
-        this.showTip('字幕：' + label);
-      } else {
-        this.curAud = idx;
-        this.showTip('音轨：' + label);
-      }
-      this.scheduleHide();
-    }).catch((e: BusinessError) => {
-      hilog.error(DOMAIN, TAG, 'selectTrack %{public}d failed: %{public}s / %{public}d',
-        idx, e.message, e.code);
-      this.showTip('这条轨道切不过去（' + e.code + '）');
-    });
+    this.scheduleHide();
   }
 
   // ---------------- 直播多线路 ----------------
@@ -1758,6 +1848,8 @@ struct Player {
     }
     this.disarmStallRecover();
     this.subText = '';
+    this.bufferedMs = 0;
+    this.cachePeak = 0;
     this.clearAudioWarn();
     // 换集/换线路后轨道表必须重读：新实例的 track_index 与上一集毫无关系
     // 外挂字幕也要清：否则上一集的解析结果会串到新片，直到 autoAttachSub 才纠正
@@ -1775,6 +1867,22 @@ struct Player {
     this.menuMode = '';
     this.menuHover = '';
     if (p) {
+      // 主动解绑旧实例的监听：gen 校验是第二道防线，先把回调源掐掉更干净。
+      // 不解的话，release() 完成前旧实例还能抛一次 stateChange，
+      // 误把新片的 isPlaying / 连接状态改掉。
+      try {
+        p.off('stateChange');
+        p.off('error');
+        p.off('subtitleUpdate');
+        p.off('bufferingUpdate');
+        p.off('timeUpdate');
+        p.off('durationUpdate');
+        p.off('videoSizeChange');
+        p.off('speedDone');
+        p.off('seekDone');
+      } catch (e) {
+        // 状态不对时 off 会抛，忽略：gen 校验仍然有效
+      }
       p.release().catch(() => {});
     }
     // 本地预取文件的句柄要跟着播放器一起放掉，不然下次打开会占着文件
@@ -2033,6 +2141,10 @@ struct Player {
           if (d > 0) {
             this.durTime = d;
           }
+          // 播放头不会退到灰条后面：缓冲事件是脉冲式的，两次之间 curTime 会继续前进
+          if (this.bufferedMs < this.curTime) {
+            this.bufferedMs = this.curTime;
+          }
           // 外挂字幕走自绘：按播放时间取当前该显示的那条。
           // 引擎那条链路在 extCues 非空时已经不往 subText 写了，这里独占。
           if (this.extCues.length > 0) {
@@ -2199,6 +2311,7 @@ struct Player {
       return;
     }
     this.started = true;
+    this.wantPlaying = true;
     const resume: number = this.savedProgress;
     hilog.info(DOMAIN, TAG, 'tryPlay resume=%{public}d dur=%{public}d', resume, this.durTime);
     const canResume: boolean = !this.isLive && resume > 0 && resume < this.durTime - 3000;
@@ -2222,7 +2335,14 @@ struct Player {
     }
     // 剩下两种情况都从头播：进度太浅（几十秒，不值得为它等一整窗下载），
     // 或者根本没有本地预取（网络直连，播放器自己管缓冲）
+    const g: number = this.gen;
     this.player.play().then(() => {
+      // play 是异步的：这段 then 执行时用户可能已经点了暂停，
+      // 不能在意图已翻转的情况下把 isPlaying 设回 true。
+      if (g !== this.gen || !this.wantPlaying) {
+        hilog.info(DOMAIN, TAG, 'play settled but wantPlaying=false, keep paused');
+        return;
+      }
       hilog.info(DOMAIN, TAG, 'play ok, state=%{public}s cur=%{public}d',
         this.player === null ? '?' : this.player.state,
         this.player === null ? -1 : this.player.currentTime);
@@ -2308,18 +2428,51 @@ struct Player {
       return;
     }
     if (this.isPlaying) {
-      this.player.pause();
+      // 先翻意图再打 pause：这样先一步落地的 playing 回调会主动回拉暂停，
+      // 迟到的 play().then 也不会把 isPlaying 设回去。
+      this.wantPlaying = false;
+      this.enforcePause(this.gen);
       this.isPlaying = false;
       this.closePauseAudio();
       this.clearHide();
       this.uiVisible = true; // 暂停时保持控制栏可见，方便看清状态
       this.showTip('已暂停');
     } else {
+      this.wantPlaying = true;
+      const g: number = this.gen;
       this.player.play().then(() => {
+        if (g !== this.gen || !this.wantPlaying) {
+          return;
+        }
         this.isPlaying = true;
         this.showTip('继续播放');
         this.scheduleHide();
       }).catch(() => {});
+    }
+  }
+
+  /**
+   * 把引擎强制拉回暂停，对齐 wantPlaying=false。
+   * 用于「用户点了暂停，但引擎正往 playing 走」的竞态：不主动回拉的话，
+   * 画面会继续播，界面却显示已暂停。带防重入，连点也不会打多次 pause。
+   */
+  private enforcePause(g: number): void {
+    if (this.pauseEnforceInFlight) {
+      return;
+    }
+    const p: media.AVPlayer | null = this.player;
+    if (p === null || g !== this.gen || this.wantPlaying) {
+      return;
+    }
+    this.pauseEnforceInFlight = true;
+    try {
+      if (p.state === 'playing') {
+        p.pause().catch(() => {});
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'enforcePause threw: %{public}s', (e as Error).message);
+    } finally {
+      this.pauseEnforceInFlight = false;
     }
   }
 
@@ -2556,6 +2709,8 @@ struct Player {
     // 这一窗要下十几秒。旧位置继续播的话，播放器很快就会读到「还没下载」的零区：
     // 画面冻在最后一帧、声音却还在走，等下载追上才「突然跳过去」。
     // 所以先停住画面和声音，窗口落地后再在新位置重新起。
+    // 标记豁免：这次暂停是内部行为，别让 paused 回调以为是要恢复的意外暂停。
+    this.internalPauseUntilTs = Date.now() + 10000;
     this.player.pause().catch(() => {});
     this.isPlaying = false;
     this.showTip('正在取这一段…', 60000);
@@ -2622,6 +2777,8 @@ struct Player {
       // 这版 SDK 的 seek 返回 void（不是 Promise），只能靠下面的探针确认有没有落地
       p.seek(target, media.SeekMode.SEEK_PREV_SYNC);
       this.curTime = target;
+      // 跳转后旧缓冲值作废，灰条收回到落点，等新的 CACHED_DURATION/PERCENT 再涨上去
+      this.bufferedMs = target;
       this.markUserSeek();
       // 探针：跳完 2s / 8s 各看一眼位置，确认真的落地了而不是「冻住等很久」
       const probe = (ms: number) => {
@@ -2764,10 +2921,12 @@ struct Player {
   }
 
   private applySpeed(): void {
-    if (!this.player) {
+    const s = SPEEDS[this.speedIdx];
+    if (!this.player || !this.preparedReady) {
+      // prepared 之前调 setSpeed 会抛 5400102，先记下来等 prepared 落地
+      this.pendingSpeed = s;
       return;
     }
-    const s = SPEEDS[this.speedIdx];
     let mode: media.PlaybackSpeed = media.PlaybackSpeed.SPEED_FORWARD_1_00_X;
     if (s === 1.25) {
       mode = media.PlaybackSpeed.SPEED_FORWARD_1_25_X;
@@ -3331,6 +3490,19 @@ struct Player {
               Text(this.fmt(this.curTime)).fontColor('#ffffff').fontSize(14).width(70)
               // Progress 只是展示组件，不会响应点击；外面套一层可命中的 Stack 承担进度条交互
               Stack() {
+                // 缓冲灰条：铺在播放进度下面，看出已经拉下来多少
+                if (!this.isLive && this.durTime > 0) {
+                  Progress({
+                    value: Math.min(this.bufferedMs, this.durTime),
+                    total: this.durTime,
+                    type: ProgressType.Linear
+                  })
+                    .width('100%')
+                    .height(8)
+                    .color('#7A7A7A')
+                    .backgroundColor('#333333')
+                    .hitTestBehavior(HitTestMode.None)
+                }
                 Progress({
                   value: this.curTime,
                   total: this.durTime > 0 ? this.durTime : 1,
@@ -3339,7 +3511,8 @@ struct Player {
                   .width('100%')
                   .height(8)
                   .color('#FF6B00')
-                  .backgroundColor('#555555')
+                  // 透明轨道，露出下面那条缓冲灰条
+                  .backgroundColor('#00000000')
                   // 让点击落到外层 Stack，坐标才是相对整条进度条的
                   .hitTestBehavior(HitTestMode.None)
               }
