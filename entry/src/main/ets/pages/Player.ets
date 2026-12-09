@@ -19,6 +19,10 @@ import { AppState } from '../utils/AppState';
 import { SniffWeb } from '../components/SniffWeb';
 import { sniffer } from '../utils/WebSniffer';
 import { PRESS_OPACITY } from '../utils/UiFx';
+import { SubFetch } from '../utils/SubFetch';
+import { SubRender, SubCue } from '../utils/SubRender';
+import { pushServer, PushedFile } from '../utils/PushServer';
+import { QrView } from '../components/QrView';
 
 /** 深于此才值得为续播等一整窗下载；更浅的进度直接从头播，体验更连贯 */
 const RESUME_MIN_MS: number = 5 * 60 * 1000;
@@ -222,6 +226,17 @@ struct Player {
   @State subOn: boolean = true;
   /** 引擎推过字幕、或轨道表里报过字幕轨；用来决定控制条画不画「字幕」按钮 */
   @State subSeen: boolean = false;
+  /** 已挂上的外挂字幕（沙箱路径）；空串 = 没挂，走片源内置轨 */
+  @State subFile: string = '';
+  /** 外挂字幕解析出来的时间轴。非空时字幕由自己按 currentTime 画，引擎推的一律丢弃 */
+  private extCues: SubCue[] = [];
+  /** 外挂字幕的来历，菜单里显示用（文件名或地址） */
+  @State subFrom: string = '';
+  /** 手机推送字幕的浮层状态 */
+  @State pushOpen: boolean = false;
+  @State pushUrl: string = '';
+  @State pushMsg: string = '';
+  private pushTimer: number = -1;
   /** 音轨本机解不了的提示（DDP / AC3 / DTS / TrueHD）；空 = 不提示 */
   @State audioWarn: string = '';
   private audioWarnTimer: number = -1;
@@ -629,6 +644,8 @@ struct Player {
             this.durTime = 0;
           }
           this.applyScaleMode();
+          // 外挂字幕必须在 fdSrc 设好之后挂，prepared 是最早的稳妥时机
+          this.autoAttachSub();
           // 轨道表只有在 prepared 之后才拿得到（提前调报 5400102）
           this.loadTracks(p, g);
           this.tryPlay();
@@ -697,6 +714,11 @@ struct Player {
       // 不走 addSubtitleFromUrl —— 那是给外挂 srt 用的，我们播的是本地 fd。
       p.on('subtitleUpdate', (info: media.SubtitleInfo) => {
         if (g !== this.gen) {
+          return;
+        }
+        // 挂了外挂字幕就完全交给自绘链路：引擎这条是片源内置轨，
+        // 让它显示出来等于把外挂字幕和内置字幕叠在一起。
+        if (this.extCues.length > 0) {
           return;
         }
         const t: string = cleanSub(info.text ?? '');
@@ -1206,12 +1228,9 @@ struct Player {
     if (mode === 'sub' && !this.hasSubs()) {
       return;
     }
-    if (mode === 'sub' && this.subTracks.length === 0) {
-      // 引擎在推字幕、但轨道表里没这条轨（0 sub），没得选轨：
-      // 按钮直接当开关用，不弹只有一行「关闭字幕」的空菜单
-      this.setSubOn(!this.subOn);
-      return;
-    }
+    // 字幕菜单里除了选轨还有「手机推送字幕」，所以哪怕只有一条轨（甚至轨道表
+    // 里一条都没报、只靠 subtitleUpdate 推来的那种），也必须弹菜单，
+    // 不能拿按钮当纯开关——否则推送入口永远点不到。
     if (mode === 'aud' && !this.hasAuds()) {
       return;
     }
@@ -1232,6 +1251,213 @@ struct Player {
   private closeMenu(): void {
     this.menuOn = false;
     this.menuHover = '';
+    this.scheduleHide();
+  }
+
+  // ---------------- 外挂字幕（手机推送 / 已保存） ----------------
+
+  /**
+   * 这一片的外挂字幕缓存名。
+   * 优先用本地预取文件名（同片重播、切集都能各自对上）；
+   * 远程直链（网盘直连、没走预取的那种）没有本地文件名可借，
+   * 退回「片名哈希 + 集 + 线路」，同一片重进还是同一个键。
+   */
+  private subCacheKey(): string {
+    const p: string = this.localPath;
+    if (p.length === 0) {
+      if (this.title.length === 0) {
+        return '';
+      }
+      return 'r' + this.hashKey(this.title) + '_' + this.epIdx + '_' + this.lineNo;
+    }
+    const slash: number = p.lastIndexOf('/');
+    let n: string = slash >= 0 ? p.substring(slash + 1) : p;
+    const dot: number = n.lastIndexOf('.');
+    if (dot > 0) {
+      n = n.substring(0, dot);
+    }
+    return n;
+  }
+
+  /** 稳定小哈希，只给缓存文件名用，不用它做任何安全判断 */
+  private hashKey(s: string): string {
+    let h: number = 5381;
+    for (let i = 0; i < s.length; i++) {
+      h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    }
+    return h.toString(16);
+  }
+
+  private ctxOf(): common.UIAbilityContext | null {
+    try {
+      return this.getUIContext().getHostContext() as common.UIAbilityContext;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** prepared 之后把上次给这一片推过的字幕自动带回来 */
+  private autoAttachSub(): void {
+    if (this.isLive) {
+      return;
+    }
+    const key: string = this.subCacheKey();
+    if (key.length === 0) {
+      return;
+    }
+    const ctx: common.UIAbilityContext | null = this.ctxOf();
+    if (ctx === null) {
+      return;
+    }
+    const path: string = SubFetch.cached(ctx, key);
+    if (path.length === 0) {
+      return;
+    }
+    this.subFile = path;
+    const slash: number = path.lastIndexOf('/');
+    this.subFrom = slash >= 0 ? path.substring(slash + 1) : path;
+    hilog.info(DOMAIN, TAG, 'auto attach subtitle %{public}s', path);
+    this.doAttachSub(path);
+  }
+
+  private async doAttachSub(path: string, fromPush: boolean = false): Promise<void> {
+    const p = this.player;
+    if (p === null) {
+      return;
+    }
+    const g: number = this.gen;
+    // 自己解析字幕、按播放时间画。不挂引擎：MateTV 实测 addSubtitleFromFd
+    // 既不把字幕加进 getTrackDescription()，subtitleUpdate 也继续推内置轨，
+    // 轨道表里根本没有外挂这条，selectTrack 无从下手。
+    const cues: SubCue[] = SubRender.parse(path);
+    if (g !== this.gen) {
+      return;
+    }
+    if (cues.length === 0) {
+      this.subFile = '';
+      this.subFrom = '';
+      const msg: string = '字幕文件读不出内容，只支持 srt / ass / vtt';
+      if (fromPush) {
+        this.pushMsg = msg;
+      } else {
+        this.showTip(msg);
+      }
+      return;
+    }
+    this.extCues = cues;
+    this.subFile = path;
+    this.subOn = true;
+    this.subSeen = true;
+    this.subText = '';
+    if (this.subTimer >= 0) {
+      clearTimeout(this.subTimer);
+      this.subTimer = -1;
+    }
+    // 手机推送：收到就关掉二维码浮层，别挡着画面
+    if (fromPush) {
+      this.stopSubPush();
+    }
+    this.showTip('外挂字幕已挂上');
+  }
+
+  /** 开手机推送：电视起局域网服务，二维码里是上传页地址 */
+  private async startSubPush(): Promise<void> {
+    this.lastBtnTapTs = Date.now();
+    this.menuOn = false;
+    this.menuMode = '';
+    if (this.isLive) {
+      this.showTip('直播不支持外挂字幕');
+      return;
+    }
+    this.pushOpen = true;
+    this.pushUrl = '';
+    this.pushMsg = '正在启动…';
+    await pushServer.start('sub');
+    if (!pushServer.isRunning()) {
+      this.pushMsg = pushServer.error().length > 0 ? pushServer.error() : '推送服务起不来';
+      return;
+    }
+    this.pushUrl = pushServer.url();
+    if (this.pushUrl.length === 0) {
+      this.pushMsg = '服务起来了但没拿到地址，检查电视 Wi-Fi';
+      return;
+    }
+    this.pushMsg = '手机扫下面二维码，选字幕文件上传';
+    this.startPushPoll();
+  }
+
+  private startPushPoll(): void {
+    this.stopPushPoll();
+    this.pushTimer = setInterval(() => {
+      const f: PushedFile | null = pushServer.takeFile();
+      if (f === null) {
+        return;
+      }
+      this.onPushedFile(f);
+    }, 800);
+  }
+
+  private stopPushPoll(): void {
+    if (this.pushTimer !== -1) {
+      clearInterval(this.pushTimer);
+      this.pushTimer = -1;
+    }
+  }
+
+  private onPushedFile(f: PushedFile): void {
+    const ctx: common.UIAbilityContext | null = this.ctxOf();
+    if (ctx === null) {
+      return;
+    }
+    const key: string = this.subCacheKey();
+    if (key.length === 0) {
+      this.pushMsg = '这部片还没落盘，先播几秒再推';
+      return;
+    }
+    const path: string = SubFetch.saveBytes(ctx, key, f.name, f.data);
+    if (path.length === 0) {
+      this.pushMsg = '只收 srt / ass / ssa / vtt';
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'subtitle pushed: %{public}s (%{public}d bytes)',
+      f.name, f.data.byteLength);
+    this.subFile = path;
+    this.subFrom = f.name;
+    this.pushMsg = '已收到 ' + f.name + '，挂载中…';
+    this.doAttachSub(path, true);
+  }
+
+  private stopSubPush(): void {
+    this.stopPushPoll();
+    this.pushOpen = false;
+    this.pushUrl = '';
+    this.pushMsg = '';
+    pushServer.stop();
+  }
+
+  /**
+   * 移除外挂字幕。自绘字幕清空后，引擎那条内置轨一直在推，画面立刻回到片源字幕，
+   * 不需要也不应该去 selectTrack（这台设备上字幕轨 deselect/select 都不可靠）。
+   */
+  private removeSubFile(): void {
+    this.lastBtnTapTs = Date.now();
+    this.menuOn = false;
+    this.menuMode = '';
+    const ctx: common.UIAbilityContext | null = this.ctxOf();
+    const key: string = this.subCacheKey();
+    if (ctx !== null && key.length > 0) {
+      SubFetch.remove(ctx, key);
+    }
+    this.extCues = [];
+    this.subFile = '';
+    this.subFrom = '';
+    this.subOn = true;
+    this.subText = '';
+    if (this.subTimer >= 0) {
+      clearTimeout(this.subTimer);
+      this.subTimer = -1;
+    }
+    this.showTip('已移除外挂字幕');
     this.scheduleHide();
   }
 
@@ -1268,12 +1494,10 @@ struct Player {
       return;
     }
     if (isSub && idx < 0) {
-      // 「关闭字幕」只做软件层关闭，**不调 deselectTrack**：
-      // 实测 deselect 之后引擎就把这条轨彻底丢了，再 selectTrack 同一轨也不会
-      // 恢复推送（画面从此永远没有字幕），而且不支持的轨道上 deselectTrack 是
-      // 同步抛错、会直接把播放页打崩。
-      // 文本轨解码开销可以忽略，字幕照常推过来、这里丢弃就行，开关都是即时的。
-      this.setSubOn(false);
+      // 开关行：点一下翻转。关/开都只动软件层，**不调 deselectTrack**——
+      // 实测 deselect 会把引擎的轨彻底丢了再也回不来，不支持的轨道上还会同步抛错
+      // 打崩进程。文本轨照常推，显示与否由这里和 subtitleUpdate 存亡决定。
+      this.setSubOn(!this.subOn);
       return;
     }
     let pr: Promise<void> | null = null;
@@ -1536,6 +1760,10 @@ struct Player {
     this.subText = '';
     this.clearAudioWarn();
     // 换集/换线路后轨道表必须重读：新实例的 track_index 与上一集毫无关系
+    // 外挂字幕也要清：否则上一集的解析结果会串到新片，直到 autoAttachSub 才纠正
+    this.extCues = [];
+    this.subFile = '';
+    this.subFrom = '';
     this.subTracks = [];
     this.audTracks = [];
     this.curSub = -1;
@@ -1804,6 +2032,14 @@ struct Player {
           const d: number = this.player.duration;
           if (d > 0) {
             this.durTime = d;
+          }
+          // 外挂字幕走自绘：按播放时间取当前该显示的那条。
+          // 引擎那条链路在 extCues 非空时已经不往 subText 写了，这里独占。
+          if (this.extCues.length > 0) {
+            const line: string = this.subOn ? SubRender.pick(this.extCues, this.curTime) : '';
+            if (line !== this.subText) {
+              this.subText = line;
+            }
           }
           // 兜底：部分 VOD HLS 播完不报 completed，而是停在 stopped（isPlaying 已为 false）。
           // 只在这种「已经不在播 + 进度到顶」的组合下补一次，播放中即使 duration 报小了也不会误跳。
@@ -2631,6 +2867,10 @@ struct Player {
     this.gen++;
     // 离场就停掉后台下载，别让它在后台白跑流量
     LocalPrefetch.cancel();
+    // 推送服务是临时开的，离场必须关，否则端口一直占着
+    if (this.pushOpen || this.pushTimer !== -1) {
+      this.stopSubPush();
+    }
     // 退出时只丢弃未松手的预览，不要再跳一次
     this.cancelSeek();
     this.clearHide();
@@ -2725,6 +2965,10 @@ struct Player {
     } else if (action === 'restart') {
       this.doSeek(0);
       this.showTip('从头播放');
+    } else if (action === 'subpush') {
+      this.startSubPush();
+    } else if (action === 'subdrop') {
+      this.removeSubFile();
     } else if (action === 'toggle') {
       this.togglePlay();
     } else if (action === 'speed') {
@@ -2772,15 +3016,57 @@ struct Player {
   }
 
   private menuCheck(isSub: boolean, idx: number): string {
-    // 「关闭字幕」那一行的勾看用户开关，轨道行的勾只在开着时才成立
+    // 「关闭/开启字幕」是开关动作行，文案本身已经说明当前状态，不显示勾
     if (isSub && idx < 0) {
-      return this.subOn ? '' : '✓';
+      return '';
     }
     if (isSub && !this.subOn) {
       return '';
     }
     const cur: number = isSub ? this.curSub : this.curAud;
     return cur === idx ? '✓' : '';
+  }
+
+  /** 菜单里的动作行（不带勾选）：点了直接执行，用于「手机推送字幕」这类入口 */
+  @Builder
+  menuActRow(label: string, detail: string, hover: string, act: string) {
+    Row() {
+      Text('')
+        .width(22)
+      Text(label)
+        .fontSize(16)
+        .fontColor('#FFB37A')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      if (detail.length > 0) {
+        Text(detail)
+          .fontSize(12)
+          .fontColor('#8a8a8a')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(0)
+          .margin({ left: 10 })
+      }
+    }
+    .width('100%')
+    .height(46)
+    .padding({ left: 10, right: 14 })
+    .borderRadius(8)
+    .backgroundColor(this.menuHover === hover ? '#33FFFFFF' : '#00000000')
+    .onHover((isHover: boolean) => {
+      if (isHover) {
+        this.menuHover = hover;
+      } else if (this.menuHover === hover) {
+        this.menuHover = '';
+      }
+    })
+    .onClick(() => {
+      this.doAction(act);
+    })
+    .onTouch((ev: TouchEvent) => {
+      ev.stopPropagation();
+    })
   }
 
   /**
@@ -2795,7 +3081,9 @@ struct Player {
         .width(22)
         .fontSize(16)
         .fontColor('#FF8A3D')
-      Text(label)
+      // 「关闭字幕」那行是可切换的开关：文案在 Builder 里读 this.subOn，
+      // 关了之后要变成「开启字幕」，否则点了永远只能再关一次，开不回来。
+      Text(isSub && idx < 0 ? (this.subOn ? '关闭字幕' : '开启字幕') : label)
         .fontSize(16)
         .fontColor('#ffffff')
         .maxLines(1)
@@ -3192,10 +3480,23 @@ struct Player {
                     this.menuRow(false, t.idx, t.label, t.detail)
                   }, (t: TrackItem) => 'aud' + t.idx)
                 } else {
+                  // 已挂外挂字幕时，入口拆成「卸载」和「更换」两行：
+                  // 文件名不写在按钮里——那看起来像个可选的字幕条目，没人会想到点它是卸载。
+                  // 卸载按钮直接写明后果（恢复片源字幕）。
+                  if (this.subFile.length > 0) {
+                    this.menuActRow('卸载外挂字幕', '恢复片源字幕', 'spdrop', 'subdrop')
+                    this.menuActRow('更换字幕文件', '手机扫码上传', 'sp', 'subpush')
+                  } else {
+                    this.menuActRow('手机推送字幕', '手机扫码上传', 'sp', 'subpush')
+                  }
                   this.menuRow(true, -1, '关闭字幕', '')
-                  ForEach(this.subTracks, (t: TrackItem) => {
-                    this.menuRow(true, t.idx, t.label, t.detail)
-                  }, (t: TrackItem) => 'sub' + t.idx)
+                  // 挂了外挂字幕后画面由自绘层独占，切引擎内置轨看不到效果，
+                  // 这种时候别把内置轨摆成点了没反应的死选项。
+                  if (this.subFile.length === 0) {
+                    ForEach(this.subTracks, (t: TrackItem) => {
+                      this.menuRow(true, t.idx, t.label, t.detail)
+                    }, (t: TrackItem) => 'sub' + t.idx)
+                  }
                 }
               }
               .width('100%')
@@ -3219,6 +3520,79 @@ struct Player {
         .alignItems(HorizontalAlign.End)
         .padding({ right: 40, bottom: 120 })
         .hitTestBehavior(HitTestMode.None)
+      }
+
+      // 手机推送字幕：电视这边只负责把地址摆出来（二维码 + 明文），
+      // 手机扫码打开上传页，选完文件就挂上，不用在电视上打字。
+      if (this.pushOpen) {
+        Column() {
+          Stack({ alignContent: Alignment.TopEnd }) {
+            Column() {
+              Text('手机推送字幕')
+                .fontSize(20)
+                .fontColor('#ffffff')
+                .padding({ left: 44, right: 44 })
+              Text(this.pushMsg)
+                .fontSize(14)
+                .fontColor('#9b9ba3')
+                .textAlign(TextAlign.Center)
+                .margin({ top: 10 })
+              if (this.pushUrl.length > 0) {
+                Column() {
+                  QrView({ content: this.pushUrl, box: 240 })
+                }
+                .margin({ top: 18 })
+                .padding(12)
+                .backgroundColor('#ffffff')
+                .borderRadius(12)
+
+                Text(this.pushUrl)
+                  .fontSize(15)
+                  .fontColor('#FFB37A')
+                  .margin({ top: 14 })
+                Text('手机与电视要在同一个 Wi-Fi')
+                  .fontSize(13)
+                  .fontColor('#8a8a8a')
+                  .margin({ top: 6 })
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Center)
+
+            // 关闭按钮放右上角：这个浮层常和画面字幕、底部提示叠在一起，
+            // 原来的底部按钮会被字幕压住，点不到。
+            Column() {
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(17)
+                .fontColor(['#ffffff'])
+            }
+            .width(40)
+            .height(40)
+            .borderRadius(20)
+            .backgroundColor('#33FFFFFF')
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .hitTestBehavior(HitTestMode.Default)
+            .onClick(() => {
+              this.lastBtnTapTs = Date.now();
+              this.stopSubPush();
+            })
+            .onTouch((ev: TouchEvent) => {
+              ev.stopPropagation();
+            })
+          }
+          .width(400)
+          .padding(28)
+          .backgroundColor('#F0000000')
+          .borderRadius(18)
+          .border({ width: 1, color: '#33FFFFFF' })
+          .hitTestBehavior(HitTestMode.Default)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor('#55000000')
       }
 
       // 音轨编码提示：只在整片没有一条本机可解的音轨时出现，15 秒后自隐
