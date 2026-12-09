@@ -337,7 +337,7 @@ export class PosterStore {
       }
       // 去掉纯画质/语言/年份/纯数字段；含中文或成词英文的一律保留
       const stripped: string = inner.replace(
-        /(日语中字|中文字幕|国语|粤语|中字|双语|简繁|繁体|高清|超清|蓝光|4K|1080P|2160P|720P|HDR|(?:19|20)\d{2}|\d+[GgMmKk]?|[A-Za-z0-9\-_. ]+)/g,
+        /(日语中字|中文字幕|国语|粤语|中字|双语|简繁|繁体|高清|超清|蓝光|臻彩视听|臻彩|帧绮映画|杜比全景声|杜比视界|HDR\s?Vivid|高帧率|120帧|60帧|4K|1080P|2160P|720P|HDR|(?:19|20)\d{2}|\d+[GgMmKk]?|[A-Za-z0-9\-_. ]+)/g,
         '').trim();
       return stripped.length > 0 ? ' ' + stripped + ' ' : ' ';
     });
