@@ -265,16 +265,42 @@ export class LocalPrefetch {
     return LocalPrefetch.task !== null && !LocalPrefetch.task.cancelled;
   }
 
-  /** pos 这一段是不是已经落地了（落在可读区间里就 true） */
-  static covers(pos: number): boolean {
+  /**
+   * 续播/跳转前要往后留够的预读量。
+   * AVPlayer 的 preferredBufferDuration 是 20 秒，4K 片源码率约 2MB/s，
+   * 也就是它一落地就要往后读约 40MB。只判「这个字节已经下载」不够：
+   * 目标落在已下载区的尾部时，播两三秒就撞进全零的未下载区，画面直接冻住
+   * （实测续播 18.8s、首块 40MB 下完，跳到 21.4s 卡死）。
+   */
+  static readonly lookahead: number = 40 * 1024 * 1024;
+
+  /**
+   * [pos, pos+ahead) 这一段是不是都已经落地。
+   * ahead = 0 时退化成「这个字节在不在」。
+   */
+  static covers(pos: number, ahead: number = 0): boolean {
     const t: PrefetchTask | null = LocalPrefetch.task;
     if (t === null || t.total <= 0) {
       return true;
     }
-    if (t.tailStart > 0 && pos >= t.tailStart) {
+    if (pos < t.floor) {
+      return false;
+    }
+    const end: number = Math.min(t.total, pos + ahead);
+    if (end <= t.done) {
       return true;
     }
-    return pos >= t.floor && pos <= t.done;
+    if (t.tailLen > 0) {
+      const tailEnd: number = t.tailStart + t.tailLen;
+      // 目标整个落在尾块里，或者区间正好收在文件尾且尾块已到位
+      if (pos >= t.tailStart && end <= tailEnd) {
+        return true;
+      }
+      if (end >= tailEnd && end <= t.done) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -294,7 +320,7 @@ export class LocalPrefetch {
       return false;
     }
     const target: number = Math.max(0, Math.min(byte, t.total - 1));
-    if (LocalPrefetch.covers(target)) {
+    if (LocalPrefetch.covers(target, LocalPrefetch.lookahead)) {
       return true;
     }
     const start: number = Math.max(0, target - SEEK_MARGIN);

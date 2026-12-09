@@ -20,6 +20,9 @@ import { SniffWeb } from '../components/SniffWeb';
 import { sniffer } from '../utils/WebSniffer';
 import { PRESS_OPACITY } from '../utils/UiFx';
 
+/** 深于此才值得为续播等一整窗下载；更浅的进度直接从头播，体验更连贯 */
+const RESUME_MIN_MS: number = 5 * 60 * 1000;
+
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TVBoxPlayer';
 const SPEEDS: number[] = [1.0, 1.25, 1.75, 2.0];
@@ -238,6 +241,14 @@ struct Player {
   @State hoverKey: string = '';
   /** 「实际大小 / 全屏」：true = 画面按片源原始像素 1:1 显示（XComponent 缩到视频宽高） */
   @State actualSize: boolean = false;
+  /** 点播卡死检测：连续多少个 500ms 刻度位置没动 */
+  private stallTicks: number = 0;
+  private stallPos: number = -1;
+  /** 自愈尝试的次数与时间窗，避免在真坏片上连打 */
+  private stallHits: number = 0;
+  private stallTs: number = 0;
+  /** 右上角信息里的时钟（HH:MM） */
+  @State clockText: string = '';
   /** 片源原始分辨率（物理像素）；0 = 拿不到，此时不允许切实际大小 */
   @State videoW: number = 0;
   @State videoH: number = 0;
@@ -543,12 +554,13 @@ struct Player {
   }
 
   /**
-   * 预取完成后先看一眼音轨编码：MKV 的音轨是 AC3/E-AC3/DTS/TrueHD 时系统解不出来，
+   * 预取完成后先看一眼音轨编码：MKV 的音轨是 E-AC3/DTS/TrueHD 时系统解不出来，
    * 只有画面没声音。轨道表（getTrackDescription）有时干脆不报音轨，
    * 所以这里按容器自己读一遍，早一点把提示挂出来。
    *
-   * 注：不做转封装也不再另开一路解码（两条时间轴实测必然不同步、爆音），
-   * 这类片就是「有画面、无声」，给提示让用户换 1080p 版本。
+   * 注：AC3 不在此列（系统有 audio/ac3 软解，实测正常出声）。
+   * 也不做转封装、不再另开一路解码（两条时间轴实测必然不同步、爆音），
+   * 这类片就是「有画面、无声」，给提示让用户换其他版本。
    */
   private detectDeadAudio(path: string): void {
     if (this.isLive) {
@@ -1007,9 +1019,6 @@ struct Player {
     if (s.indexOf('EAC3') >= 0 || s.indexOf('E-AC3') >= 0) {
       return 'E-AC3';
     }
-    if (s.indexOf('AC3') >= 0) {
-      return 'AC3';
-    }
     if (s.indexOf('DTS') >= 0) {
       return 'DTS';
     }
@@ -1021,7 +1030,7 @@ struct Player {
 
   private showAudioWarn(codec: string): void {
     // 这类片从头到尾都不会有声，提示一直挂着；换片/换线路时由 clearAudioWarn 收掉
-    this.audioWarn = '此版本音轨是 ' + codec + '，本机放不出声，可换 1080p 版本';
+    this.audioWarn = '此版本音轨是 ' + codec + '，本机放不出声，可换其他版本';
     if (this.audioWarnTimer !== -1) {
       clearTimeout(this.audioWarnTimer);
       this.audioWarnTimer = -1;
@@ -1171,6 +1180,16 @@ struct Player {
       t = t.substring(2);
     }
     return t.toUpperCase();
+  }
+
+  /** 右上角信息：分辨率 · 当前时间（分辨率拿不到时只留时间） */
+  private infoText(): string {
+    const res: string = (this.videoW > 0 && this.videoH > 0)
+      ? this.videoW + '×' + this.videoH : '';
+    if (res.length > 0 && this.clockText.length > 0) {
+      return res + ' · ' + this.clockText;
+    }
+    return res.length > 0 ? res : this.clockText;
   }
 
   /** 有字幕轨、或引擎推过字幕 → 画「字幕」按钮 */
@@ -1771,6 +1790,14 @@ struct Player {
       clearInterval(this.timer);
     }
     this.timer = setInterval(() => {
+      {
+        const now: Date = new Date();
+        const t: string = now.getHours().toString().padStart(2, '0') + ':' +
+          now.getMinutes().toString().padStart(2, '0');
+        if (t !== this.clockText) {
+          this.clockText = t;
+        }
+      }
       if (this.player) {
         try {
           this.curTime = this.player.currentTime;
@@ -1787,6 +1814,8 @@ struct Player {
           }
           if (this.isLive) {
             this.checkLiveStall();
+          } else {
+            this.checkVodStall();
           }
         } catch (e) {
           // 忽略瞬时异常
@@ -1821,6 +1850,46 @@ struct Player {
       clearTimeout(this.stallTimer);
       this.stallTimer = -1;
     }
+  }
+
+  /**
+   * 点播卡死自愈。
+   *
+   * 本地文件是稀疏文件，未下载区全是零。播放器读到零区不会回头重读，
+   * 就一直冻在那一帧（实测续播 18.8s、首块 40MB 下完，跳到 21.4s = 偏移 41.8MB
+   * 正好撞上首块边界，画面再不动了，而后台还在以 10MB/s 往下填）。
+   * 这里只负责发现：位置连续 3 秒不动就往后再 seek 一下，把播放器从零区里拽出来。
+   */
+  private checkVodStall(): void {
+    if (!this.isPlaying || this.durTime <= 0 || this.connecting ||
+      this.pendingSeek || this.pendingJumpMs >= 0) {
+      this.stallTicks = 0;
+      this.stallPos = -1;
+      return;
+    }
+    if (this.curTime !== this.stallPos) {
+      this.stallPos = this.curTime;
+      this.stallTicks = 0;
+      return;
+    }
+    this.stallTicks++;
+    if (this.stallTicks < 6) {
+      return;
+    }
+    this.stallTicks = 0;
+    const now: number = Date.now();
+    if (now - this.stallTs > 30000) {
+      this.stallTs = now;
+      this.stallHits = 0;
+    }
+    this.stallHits++;
+    if (this.stallHits > 3) {
+      // 连续救不回来：多半是这条线路/这个文件真有问题，别再折腾播放器
+      return;
+    }
+    hilog.warn(DOMAIN, TAG, 'vod stall at %{public}d (try %{public}d)', this.curTime, this.stallHits);
+    this.showTip('缓冲中…', 4000);
+    this.seekCached(this.curTime + 1000);
   }
 
   /**
@@ -1900,11 +1969,12 @@ struct Player {
     const resumeByte: number = canResume ? this.byteOf(resume) : 0;
     // 注意：prepared 状态下 seek 会被播放器整个吞掉（实测位置仍是 0），
     // 只能等进了 playing 再落。所以这里只把它排进队列。
-    if (canResume && LocalPrefetch.covers(resumeByte)) {
+    // 续播点往后必须还有一整个预读窗，只判「这个字节在」会让播放器两三秒后撞进零区
+    if (canResume && LocalPrefetch.covers(resumeByte, LocalPrefetch.lookahead)) {
       this.curTime = resume;
       this.markUserSeek();
       this.queueJump(resume);
-    } else if (canResume && LocalPrefetch.isActive()) {
+    } else if (canResume && LocalPrefetch.isActive() && resume >= RESUME_MIN_MS) {
       // 续播位置还没轮到下载：先从头放着，同时直接把那一段拉下来，落地了再跳
       LocalPrefetch.jumpTo(resumeByte).then((ok: boolean) => {
         if (ok) {
@@ -1914,6 +1984,8 @@ struct Player {
         }
       });
     }
+    // 剩下两种情况都从头播：进度太浅（几十秒，不值得为它等一整窗下载），
+    // 或者根本没有本地预取（网络直连，播放器自己管缓冲）
     this.player.play().then(() => {
       hilog.info(DOMAIN, TAG, 'play ok, state=%{public}s cur=%{public}d',
         this.player === null ? '?' : this.player.state,
@@ -2237,7 +2309,7 @@ struct Player {
       return true;
     }
     const byte: number = Math.floor(t / this.durTime * total);
-    if (LocalPrefetch.covers(byte)) {
+    if (LocalPrefetch.covers(byte, LocalPrefetch.lookahead)) {
       this.doSeek(t);
       return true;
     }
@@ -2650,6 +2722,9 @@ struct Player {
       }
       this.seekBy(SEEK_BASE);
       this.showTip('快进 ' + Math.floor(SEEK_BASE / 1000) + ' 秒');
+    } else if (action === 'restart') {
+      this.doSeek(0);
+      this.showTip('从头播放');
     } else if (action === 'toggle') {
       this.togglePlay();
     } else if (action === 'speed') {
@@ -2751,6 +2826,42 @@ struct Player {
     })
     .onTouch((ev: TouchEvent) => {
       // 拦住冒泡：否则点菜单会顺带把控制层收起
+      ev.stopPropagation();
+    })
+  }
+
+  /** 「从头播放」：靠系统符号画圆形箭头，比文字符号 ⟲ 在大屏上干净得多 */
+  @Builder
+  restartBtn() {
+    Button() {
+      Row() {
+        SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
+          .fontSize(19)
+          .fontColor(['#ffffff'])
+        Text('从头')
+          .fontSize(17)
+          .fontColor('#ffffff')
+          .margin({ left: 7 })
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(54)
+    .padding({ left: 20, right: 20 })
+    .borderRadius(27)
+    .backgroundColor(this.hoverKey === 'restart' ? '#FF6B00' : '#66000000')
+    .focusable(false)
+    .onHover((isHover: boolean) => {
+      if (isHover) {
+        this.hoverKey = 'restart';
+      } else if (this.hoverKey === 'restart') {
+        this.hoverKey = '';
+      }
+    })
+    .onClick(() => {
+      this.lastBtnTapTs = Date.now();
+      this.doAction('restart');
+    })
+    .onTouch((ev: TouchEvent) => {
       ev.stopPropagation();
     })
   }
@@ -2871,6 +2982,12 @@ struct Player {
               .padding({ left: 10, right: 10, top: 3, bottom: 3 })
               .borderRadius(4)
           }
+          if (this.infoText().length > 0) {
+            Text(this.infoText())
+              .fontSize(14).fontColor('#e0e0e0')
+              .textShadow({ radius: 4, color: '#000000' })
+              .margin({ left: 16 })
+          }
         }
         .width('100%')
         .padding(24)
@@ -2989,6 +3106,7 @@ struct Player {
               }
               this.ctrlBtn('back', 26)
               this.ctrlBtn('fwd', 26)
+              this.restartBtn()
               this.gapBtn()
               this.ctrlBtn('toggle', 26)
               this.gapBtn()
@@ -3002,7 +3120,6 @@ struct Player {
               if (this.hasAuds()) {
                 this.ctrlBtn('aud', 18)
               }
-              this.ctrlBtn('size', 26)
               this.ctrlBtn('exit', 26)
             }
             .margin({ top: 16 })
@@ -3017,7 +3134,6 @@ struct Player {
             if (this.lineCount > 1) {
               this.ctrlBtn('line', 26)
             }
-            this.ctrlBtn('size', 26)
             this.ctrlBtn('exit', 26)
           }
           .width('100%')
@@ -3149,8 +3265,9 @@ struct Player {
         .height('100%')
         .justifyContent(FlexAlign.End)
         .alignItems(HorizontalAlign.Center)
-        // 118vp：实测控制条按钮从 y=1841 起（2160 高），92vp 时字幕底边会压到按钮
-        .padding({ bottom: 118 })
+        // 控制条可见时要让开两行：进度条在 570vp 一线上，字幕底边得压到它上面；
+        // 控制条收起时贴回画面下方，别顶着一大块空白
+        .padding({ bottom: this.uiVisible ? 176 : 64 })
         .hitTestBehavior(HitTestMode.None)
       }
 
