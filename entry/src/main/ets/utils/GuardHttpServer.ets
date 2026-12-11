@@ -70,6 +70,23 @@ class GuardHttpServerImpl {
     this.origins.set(o, (this.origins.get(o) ?? 0) + 1);
   }
 
+  /**
+   * 连不上的 host 冷却表：host → 解封时间戳。
+   *
+   * 规则脚本搜索时会顺序试好几个路径，其中经常夹着已经挂掉的备用 IP
+   * （实测 38.76.197.172:12521 一个站就要等 4 次、每次 5~7 秒才失败）。
+   * 一个站 28 秒里有 28 秒花在死地址上，聚合根本跑不动。
+   * 这里第一次连不上就把 host 封 30 秒，后续同 host 的请求立刻返回失败，
+   * 规则会马上 fallback 到可用的域名。
+   */
+  private deadHosts: Map<string, number> = new Map<string, number>();
+  private static readonly DEAD_MS: number = 30000;
+
+  private hostOf(url: string): string {
+    const m: RegExpExecArray | null = /^(https?:\/\/[^/?#]+)/i.exec(url);
+    return m === null ? '' : m[1].toLowerCase();
+  }
+
   async start(): Promise<number> {
     if (this.started && this.port > 0) {
       return this.port;
@@ -172,6 +189,12 @@ class GuardHttpServerImpl {
   private async http(url: string, options: Record<string, Object>): Promise<WireResp> {
     const t0: number = Date.now();
     this.countOrigin(url);
+    const host: string = this.hostOf(url);
+    if (host.length > 0 && (this.deadHosts.get(host) ?? 0) > Date.now()) {
+      guardWarn('GET skip 0ms host_dead ' + url);
+      const dead: WireResp = { code: 0, content: '', error: 'http_host_dead', url: url };
+      return dead;
+    }
     const request = http.createHttp();
     try {
       const methodNum: number = Number(options['method'] ?? 0) as number;
@@ -193,13 +216,17 @@ class GuardHttpServerImpl {
       if (timeout < 1000) {
         timeout = 1000;
       }
-      if (timeout > 25000) {
-        timeout = 25000;
+      // 上限从 25 秒收到 12 秒：规则里不少站把 timeout 设成 20~25 秒，
+      // 撞上不回数据的死地址时一个站就烧掉半分钟。
+      if (timeout > 12000) {
+        timeout = 12000;
       }
+      // 建连和读分开给：连不上的地址 4 秒就放弃，别占着读超时的额度
+      const connectTo: number = timeout > 4000 ? 4000 : timeout;
       const opts: http.HttpRequestOptions = {
         method: method,
         header: header,
-        connectTimeout: timeout,
+        connectTimeout: connectTo,
         readTimeout: timeout,
         expectDataType: http.HttpDataType.STRING
       };
@@ -227,6 +254,13 @@ class GuardHttpServerImpl {
     } catch (e) {
       const err = e as BusinessError;
       guardWarn('GET fail ' + (Date.now() - t0) + 'ms code=' + err.code + ' ' + url);
+      // 连不上 / 超时：这个 host 先封 30 秒。规则脚本同一站会连试好几个路径，
+      // 不封就是每个路径都干等一整个超时；封了之后同 host 后续请求立刻失败，
+      // 规则马上 fallback 到能用的域名。
+      if (host.length > 0) {
+        this.deadHosts.set(host, Date.now() + GuardHttpServerImpl.DEAD_MS);
+        guardWarn('host dead 30s: ' + host);
+      }
       const bad: WireResp = { code: 0, content: '', error: 'http_' + err.code, url: url };
       return bad;
     } finally {

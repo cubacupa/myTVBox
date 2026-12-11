@@ -161,6 +161,8 @@ class GuardNativeImpl {
         guardWarn('bootstrap no rule ' + adapter);
         return null;
       }
+      // 解包也是在同一个 JS 上下文里跑的，之前 prepare 进去的规则已经不可信
+      this.rule = '';
       return obj;
     });
   }
@@ -194,6 +196,7 @@ class GuardNativeImpl {
       if (!obj.rule || obj.rule.length === 0) {
         return null;
       }
+      this.rule = '';
       return obj;
     });
   }
@@ -225,34 +228,32 @@ class GuardNativeImpl {
       if (!obj.rule || obj.rule.length === 0) {
         return null;
       }
+      this.rule = '';
       return obj;
     });
   }
 
-  /** 加载规则（bootstrap 产出的 "var cfg=…;var rule=…;"） */
-  async prepare(ruleCode: string): Promise<void> {
+  /**
+   * 执行一次规则方法：装规则 + 调用，必须落在同一个 enqueue 单元里。
+   *
+   * native 只有一个 JS 上下文。早先把 prepare 和 call 拆成两次入队，聚合搜索时
+   * 8 条车道同时进来，队列会变成 prepare(A) prepare(B) … call(A)：轮到 call(A)
+   * 时上下文里跑的是 B 的规则，一个明明能搜到片的站也会报 drpy_source_unavailable。
+   * 单站搜索只排一条，永远撞不上 —— 这就是「单站一秒出结果、聚合全挂」的全部原因。
+   */
+  async execute(ruleCode: string, method: string, args: Object[]): Promise<string> {
     await this.init();
-    return this.enqueue(async (): Promise<void> => {
-      if (this.rule === ruleCode) {
-        return;
-      }
-      const t0: number = Date.now();
-      const err: string = await this.run('prepare', ruleCode, '', '');
-      if (err.length > 0) {
-        this.rule = '';
-        throw new Error('guard_prepare: ' + err.slice(0, 160));
-      }
-      this.rule = ruleCode;
-      guardLog('prepare ok in ' + (Date.now() - t0) + 'ms');
-    });
-  }
-
-  /** 执行 home/category/detail/search/play，返回原始 JSON 字符串 */
-  async call(method: string, args: Object[]): Promise<string> {
-    if (!this.ready || this.rule.length === 0) {
-      throw new Error('guard_not_ready');
-    }
     return this.enqueue(async (): Promise<string> => {
+      if (this.rule !== ruleCode) {
+        const tp: number = Date.now();
+        const perr: string = await this.run('prepare', ruleCode, '', '');
+        if (perr.length > 0) {
+          this.rule = '';
+          throw new Error('guard_prepare: ' + perr.slice(0, 160));
+        }
+        this.rule = ruleCode;
+        guardLog('prepare ok in ' + (Date.now() - tp) + 'ms');
+      }
       const t0: number = Date.now();
       const argsJson: string = JSON.stringify(args);
       const result: string = await this.run('call', method, argsJson, '');

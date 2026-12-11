@@ -19,8 +19,25 @@ const F_HIST_BGM: string = 'tvbox_search_history_bgm.json';
 const HIST_MAX: number = 20;
 /** 聚合搜索同时最多跑几个站（盒子 4 核，8 条车道刚好铺满又不至于打爆站点） */
 const AGG_CONCURRENCY: number = 8;
-/** 聚合总预算：到点就不再等，慢站丢下 */
+/**
+ * 聚合预算：到点后不再派新站，但**已经派出去的站允许把结果收回来**。
+ *
+ * 以前到点直接收尾，正在跑的站回来时被 finalized 挡掉，结果白扔——规则站在
+ * native 里串行，第一个站（常常是当前站）单站就要三十几秒，于是「单站搜得到、
+ * 聚合一条没有」。现在预算只负责停止派发，不负责丢结果。
+ */
 const AGG_BUDGET_MS: number = 30000;
+/** 宽限：预算到点后再给已派出的站这么久，还不回来才硬收（防 native 永久卡死） */
+const AGG_GRACE_MS: number = 40000;
+/**
+ * 一次聚合最多搜几个站。
+ *
+ * 所有规则站在 native 里共用同一个 QuickJS 上下文，物理上串行（GuardNative
+ * 的 enqueue 链），8 条车道并不能真并行。一次铺 44 个站的结果是 30 秒预算
+ * 里只跑完两三个，界面看起来就是「搜了等于没搜」。改成一批 10 个：先出结果，
+ * 剩下的一键接着搜。
+ */
+const AGG_BATCH: number = 10;
 
 /**
  * 搜索页：当前站点搜索，或聚合配置里全部可用站点（边搜边出，进详情页即中止）。
@@ -53,15 +70,27 @@ struct SearchPage {
   /** 聚合进度：正在搜第几个站 / 已搜完几个 / 一共几个，左侧历史区上方的状态行读它 */
   @State scanAt: number = 0;
   @State scanTotal: number = 0;
+  /** 本批第一个站在整条队列里的序号（1 起）。第一批是 1，第二批是 11… */
+  @State scanFrom: number = 0;
   @State scanSite: string = '';
-  /** 上一轮搜完的收尾文案（「已搜 8 个站点 · 12 条结果」），新一轮开始时清掉 */
+  /** 上一轮搜完的收尾文案（「已搜 10/44」），新一轮开始时清掉 */
   @State scanDone: string = '';
+  /** 收尾时放右边那半句（「12 条 · 还有 34 站未搜」），左边只留进度 */
+  @State scanMeta: string = '';
   /** 番剧模式：站点范围只含番剧站（type=9），当前站按番剧站算 */
   @State bgmMode: boolean = false;
   /** 搜索代次：进详情页、页面被盖住就 +1，正在跑的站点任务发现代次变了立刻收手 */
   private gen: number = 0;
   /** 搜索轮次：每点一次搜索 +1，用来把上一轮的收尾挡在新一轮之外 */
   private searchId: number = 0;
+  /** 分批聚合：整条待搜队列、下一个待搜位置、本轮关键词、本批是否在跑 */
+  private aggQueue: SiteCfg[] = [];
+  private aggPos: number = 0;
+  private aggWd: string = '';
+  /** 队列里还没搜的站总数（收尾文案「还有 X 站未搜」用） */
+  @State aggRest: number = 0;
+  @State aggTotal: number = 0;
+  @State aggBusy: boolean = false;
 
   aboutToAppear(): void {
     this.wd = '';
@@ -99,6 +128,23 @@ struct SearchPage {
 
   private scopeCur(): SiteCfg | null {
     return this.bgmMode ? AppState.bgmSite : AppState.currentSite;
+  }
+
+  /**
+   * 聚合结果卡片上的站点短名。配置里的名字带一堆 emoji 和「更新日期」尾巴，
+   * 直接贴到卡上又长又花，这里只留中文/字母/数字，压成短标签。
+   */
+  private siteLabelOf(key: string): string {
+    if (!this.agg || key.length === 0) {
+      return '';
+    }
+    for (const s of this.scope()) {
+      if (s.key === key) {
+        const n: string = (s.name ?? '').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]+/g, ' ').trim();
+        return n.length > 12 ? n.substring(0, 12) : n;
+      }
+    }
+    return key.length > 12 ? key.substring(0, 12) : key;
   }
 
   /**
@@ -289,9 +335,17 @@ struct SearchPage {
     this.items = [];
     this.qualityMap = new Map<string, string>();
     this.scanDone = '';
+    this.scanMeta = '';
     this.scanAt = 0;
     this.scanTotal = 0;
+    this.scanFrom = 0;
     this.scanSite = '';
+    // 新一轮搜索：分批队列整个作废，别把上一轮的站带进来
+    this.aggQueue = [];
+    this.aggPos = 0;
+    this.aggRest = 0;
+    this.aggTotal = 0;
+    this.aggBusy = false;
     // 两个号各管一件事，别混：
     //   searchId —— 每轮搜索 +1。旧一轮的收尾不许动新一轮的界面（换关键词时最容易撞）；
     //   gen      —— 取消信号。进详情页 / 页面被盖住 / 退后台时 +1，在跑的站点任务看到就收手。
@@ -305,50 +359,6 @@ struct SearchPage {
       this.qualityMap = m;
     };
     let hidden: number = 0;
-    let failed: number = 0;
-    let done: number = 0;
-    let finalized: boolean = false;
-    let budgetHit: boolean = false;
-    let timer: number = -1;
-    const skipped: string[] = [];
-    /** 收尾只做一次：正常搜完、或是到点收网，都从这里出去 */
-    const finish = (): void => {
-      if (finalized) {
-        return;
-      }
-      finalized = true;
-      if (timer >= 0) {
-        clearTimeout(timer);
-      }
-      if (this.searchId !== myId) {
-        return;
-      }
-      this.loading = false;
-      if (this.gen !== gen) {
-        this.scanDone = '已停止 · 已搜 ' + done + ' 个站点';
-        return;
-      }
-      if (skipped.length > 0) {
-        this.msg = '已跳过不支持搜索：' + skipped.join('、');
-      }
-      if (this.items.length === 0) {
-        // 全部站点都被判成「不认关键词」时，那条 skipped 提示比
-        // 「没有搜到结果」更有用（用户得知道为什么），别让它被覆盖
-        this.msg = this.msg.length > 0
-          ? this.msg + ' · 没搜到相关结果'
-          : (hidden > 0 ? '结果已按家长锁隐藏，解锁后可见'
-            : '没有搜到结果 · 可粘贴详情页链接或「站点#id」直达');
-      }
-      if (budgetHit) {
-        this.scanDone = '已搜 ' + done + '/' + this.scanTotal + ' 站 · ' +
-          this.items.length + ' 条 · 超时收网';
-      } else if (failed > 0) {
-        this.scanDone = '已搜 ' + this.scanTotal + ' 站 · ' + this.items.length + ' 条 · ' +
-          failed + ' 站失败';
-      } else {
-        this.scanDone = '已搜 ' + this.scanTotal + ' 站 · ' + this.items.length + ' 条';
-      }
-    };
     try {
       if (this.agg) {
         // 网页模式规则要在隐藏 WebView 里真跑页面，一个站就能拖十几秒，
@@ -380,78 +390,21 @@ struct SearchPage {
         for (const s of slow) {
           targets.push(s);
         }
-        this.scanTotal = targets.length;
         if (targets.length === 0) {
           this.msg = this.bgmMode ? '没有可用的番剧站' : '没有可用的资源站';
+          this.loading = false;
           return;
         }
-        // 8 条车道并发：一个站卡死只浪费它自己那条，其余照跑；谁先回来谁的结果先上屏。
-        // 总预算 30 秒到点收网，慢站直接丢下（socket 读掐不断，只能不理它）。
-        let next: number = 0;
-        const lane = async (): Promise<void> => {
-          while (true) {
-            if (this.gen !== gen || finalized) {
-              return;
-            }
-            const i: number = next;
-            if (i >= targets.length) {
-              return;
-            }
-            next = i + 1;
-            const s: SiteCfg = targets[i];
-            try {
-              const r = await SiteApi.search(s, w, 1);
-              if (this.gen !== gen || finalized) {
-                return;
-              }
-              // 不认关键词的站点直接跳过，别把最新更新混进搜索结果
-              if (this.irrelevant(r.items, w)) {
-                skipped.push(s.name);
-              } else {
-                const got: VodItem[] = [];
-                for (const it of r.items) {
-                  it.site_key = s.key;
-                  if (this.allowed(it)) {
-                    got.push(it);
-                  } else {
-                    hidden++;
-                  }
-                }
-                if (got.length > 0) {
-                  // 一个站搜完就并一批进列表：先出来的先能点，不用等全场搜完
-                  this.items = this.items.concat(got);
-                  if (!this.bgmMode) {
-                    RatingStore.warm(got);
-                    QualityProbe.enqueueGroups(all, got, onQuality);
-                  }
-                }
-              }
-            } catch (e) {
-              failed++;
-              hilog.warn(0x0000, 'TVBOX_SEARCH', '%{public}s',
-                '聚合失败 ' + s.key + '：' + (e as Error).message);
-            }
-            if (this.gen !== gen || finalized) {
-              return;
-            }
-            done++;
-            this.scanAt = done;
-          }
-        };
-        timer = setTimeout(() => {
-          if (this.gen !== gen || finalized) {
-            return;
-          }
-          budgetHit = true;
-          finish();
-        }, AGG_BUDGET_MS);
-        const lanes: Promise<void>[] = [];
-        const width: number = targets.length < AGG_CONCURRENCY ? targets.length : AGG_CONCURRENCY;
-        for (let k = 0; k < width; k++) {
-          lanes.push(lane());
-        }
-        // 收尾交给 finish：不能在这里 await，不然 30 秒到点也醒不过来
-        Promise.all(lanes).then(() => finish()).catch(() => finish());
+        // 站多就分批：规则站在 native 里共用同一个 JS 上下文，物理串行，
+        // 一次铺 44 个站的结果是 30 秒只跑完两三个。先搜前 10 个把结果顶上屏，
+        // 剩下的留给「继续搜索」接着来。
+        this.aggWd = w;
+        this.aggQueue = targets;
+        const first: SiteCfg[] = targets.slice(0, AGG_BATCH);
+        this.aggPos = first.length;
+        this.aggRest = targets.length - first.length;
+        this.aggTotal = targets.length;
+        this.runAggBatch(w, first, all);
         return;
       }
       const site: SiteCfg | null = this.scopeCur();
@@ -470,7 +423,7 @@ struct SearchPage {
       }
       if (this.irrelevant(r.items, w)) {
         this.msg = '「' + site.name + '」搜不到关键词 · 打开聚合或换站';
-        this.scanDone = '已搜 1 个站点 · 0 条结果';
+        this.scanDone = '已搜 1 个站点';
         this.loading = false;
         return;
       }
@@ -488,12 +441,185 @@ struct SearchPage {
         RatingStore.warm(got);
         QualityProbe.enqueueGroups(this.scope(), got, onQuality);
       }
-      this.scanDone = '已搜 1 个站点 · ' + got.length + ' 条结果';
+      this.scanDone = '已搜 1 个站点';
       this.loading = false;
     } catch (e) {
       this.msg = '搜索失败：' + (e as Error).message;
       this.loading = false;
     }
+  }
+
+  /**
+   * 跑一批聚合：8 条车道 + 总预算 + 收尾。
+   *
+   * 批与批之间不清 items，结果只往后累加；每批独立算预算和计数，
+   * 「继续搜索」就是拿队列里下一批再调一次。
+   */
+  private runAggBatch(w: string, batch: SiteCfg[], all: SiteCfg[]): void {
+    const myId: number = this.searchId;
+    const gen: number = this.gen;
+    const onQuality = (key: string, label: string): void => {
+      const m: Map<string, string> = new Map<string, string>(this.qualityMap);
+      m.set(key, label);
+      this.qualityMap = m;
+    };
+    let hidden: number = 0;
+    let failed: number = 0;
+    let done: number = 0;
+    let finalized: boolean = false;
+    let budgetHit: boolean = false;
+    let softStop: boolean = false;
+    let timer: number = -1;
+    let graceTimer: number = -1;
+    const skipped: string[] = [];
+    this.scanTotal = batch.length;
+    this.scanAt = 0;
+    this.scanFrom = this.aggPos - batch.length + 1;
+    this.aggBusy = true;
+
+    /** 收尾只做一次：本批搜完、或是到点收网，都从这里出去 */
+    const finish = (): void => {
+      if (finalized) {
+        return;
+      }
+      finalized = true;
+      if (timer >= 0) {
+        clearTimeout(timer);
+      }
+      if (graceTimer >= 0) {
+        clearTimeout(graceTimer);
+      }
+      this.aggBusy = false;
+      if (this.searchId !== myId) {
+        return;
+      }
+      this.loading = false;
+      if (this.gen !== gen) {
+        this.scanDone = '已停止 · 本批已搜 ' + done + ' 个站点';
+        return;
+      }
+      if (skipped.length > 0) {
+        this.msg = '已跳过不支持搜索：' + skipped.join('、');
+      }
+      if (this.items.length === 0) {
+        // 全部站点都被判成「不认关键词」时，那条 skipped 提示比
+        // 「没有搜到结果」更有用（用户得知道为什么），别让它被覆盖
+        this.msg = this.msg.length > 0
+          ? this.msg + ' · 没搜到相关结果'
+          : (hidden > 0 ? '结果已按家长锁隐藏，解锁后可见'
+            : '没有搜到结果 · 可粘贴详情页链接或「站点#id」直达');
+      }
+      // 左栏顶条只报进度，条数与剩余挪到海报墙那条的右半
+      const at: number = this.scanFrom + (done > 0 ? done : 1) - 1;
+      this.scanDone = '已搜 ' + String(at) + '/' + String(this.aggTotal) + ' 站';
+      const bits: string[] = [];
+      if (budgetHit) {
+        bits.push('超时收网');
+      }
+      if (failed > 0) {
+        bits.push(String(failed) + ' 站失败');
+      }
+      if (this.aggRest > 0) {
+        bits.push('尚余 ' + String(this.aggRest) + ' 站未搜');
+      }
+      this.scanMeta = bits.join(' · ');
+    };
+
+    let next: number = 0;
+    const lane = async (): Promise<void> => {
+      while (true) {
+        if (this.gen !== gen || finalized) {
+          return;
+        }
+        // 预算到点只停止派新站，不等同于丢结果
+        if (softStop) {
+          return;
+        }
+        const i: number = next;
+        if (i >= batch.length) {
+          return;
+        }
+        next = i + 1;
+        const s: SiteCfg = batch[i];
+        try {
+          const r = await SiteApi.search(s, w, 1);
+          if (this.gen !== gen || finalized) {
+            return;
+          }
+          // 不认关键词的站点直接跳过，别把最新更新混进搜索结果
+          if (this.irrelevant(r.items, w)) {
+            skipped.push(s.name);
+          } else {
+            const got: VodItem[] = [];
+            for (const it of r.items) {
+              it.site_key = s.key;
+              if (this.allowed(it)) {
+                got.push(it);
+              } else {
+                hidden++;
+              }
+            }
+            if (got.length > 0) {
+              // 一个站搜完就并一批进列表：先出来的先能点，不用等整批搜完
+              this.items = this.items.concat(got);
+              if (!this.bgmMode) {
+                RatingStore.warm(got);
+                QualityProbe.enqueueGroups(all, got, onQuality);
+              }
+            }
+          }
+        } catch (e) {
+          failed++;
+          hilog.warn(0x0000, 'TVBOX_SEARCH', '%{public}s',
+            '聚合失败 ' + s.key + '：' + (e as Error).message);
+        }
+        if (this.gen !== gen || finalized) {
+          return;
+        }
+        done++;
+        this.scanAt = done;
+      }
+    };
+    timer = setTimeout(() => {
+      if (this.gen !== gen || finalized) {
+        return;
+      }
+      budgetHit = true;
+      // 只停止派发，不丢结果：已经发出去的站还在跑（规则站串行，当前站常常
+      // 三十几秒），它回来时照样能上屏。宽限到点还没收工才硬收。
+      softStop = true;
+      graceTimer = setTimeout(() => {
+        finish();
+      }, AGG_GRACE_MS);
+    }, AGG_BUDGET_MS);
+    const lanes: Promise<void>[] = [];
+    const width: number = batch.length < AGG_CONCURRENCY ? batch.length : AGG_CONCURRENCY;
+    for (let k = 0; k < width; k++) {
+      lanes.push(lane());
+    }
+    // 收尾交给 finish：不能在这里 await，不然预算到点也醒不过来
+    Promise.all(lanes).then(() => finish()).catch(() => finish());
+  }
+
+  /** 「继续搜索」：从队列里取下一批接着搜，已有结果保留 */
+  private searchMore(): void {
+    if (this.aggBusy || this.loading) {
+      return;
+    }
+    const from: number = this.aggPos;
+    if (from >= this.aggQueue.length) {
+      return;
+    }
+    const to: number = from + AGG_BATCH < this.aggQueue.length
+      ? from + AGG_BATCH : this.aggQueue.length;
+    const batch: SiteCfg[] = this.aggQueue.slice(from, to);
+    this.aggPos = to;
+    this.aggRest = this.aggQueue.length - to;
+    this.loading = true;
+    this.msg = '';
+    this.scanDone = '';
+    this.scanMeta = '';
+    this.runAggBatch(this.aggWd, batch, this.scope());
   }
 
   private goDetail(item: VodItem): void {
@@ -619,10 +745,10 @@ struct SearchPage {
   @Builder
   historyPane() {
     Column() {
-      // 聚合进度：正在搜第几个站 / 搜完剩一句汇总。搜的过程中结果一片片长出来，
-      // 光看右边的卡片不知道是搜完了还是在搜，这行就是给个「还在动」的交代。
+      // 顶条左半：即时进度 + 继续搜索。和海报墙上方那条在同一水平线上，
+      // 左半说「搜到第几个站」，右半说「出来几条、还剩多少」。
       if (this.scanTotal > 0) {
-        Row({ space: 6 }) {
+        Row({ space: 8 }) {
           if (this.loading) {
             LoadingProgress()
               .width(13)
@@ -631,18 +757,32 @@ struct SearchPage {
           }
           Text(this.loading
             ? (this.agg
-              ? ('正在搜 ' + this.scanAt + '/' + this.scanTotal + ' 站 · ' + this.items.length + ' 条')
-              : ('正在搜索 · ' + this.scanSite))
+              ? ('搜索中 ' + String(Math.min(this.scanFrom + this.scanAt, this.aggTotal)) + '/' +
+                String(this.aggTotal) + ' 站')
+              : ('搜索中 · ' + this.scanSite))
             : this.scanDone)
             .fontSize(12.5)
-            .fontColor(this.loading ? '#FFB58A' : '#7E7E8A')
-            .maxLines(2)
+            .fontColor(this.loading ? '#FFB58A' : '#8E8E9A')
+            .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+          if (!this.loading && this.aggRest > 0) {
+            // 规则站串行，一次搜不完全部；剩下的在这里一键接着搜
+            Text('继续搜索')
+              .fontSize(12)
+              .fontColor('#150A04')
+              .backgroundColor('#FFB37A')
+              .borderRadius(9)
+              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+              .onClick(() => {
+                this.searchMore();
+              })
+          }
         }
         .width('100%')
+        .height(30)
+        .margin({ top: 10, bottom: 8 })
         .alignItems(VerticalAlign.Center)
-        .margin({ bottom: 14 })
       }
 
       Row() {
@@ -651,6 +791,8 @@ struct SearchPage {
           .fontColor('#8E8E9A')
       }
       .width('100%')
+      // 有顶条时不占位；没搜索时留出与搜索框的间距
+      .margin({ top: this.scanTotal > 0 ? 4 : 14 })
 
       if (this.history.length === 0) {
         Text('搜过的关键词会留在这里')
@@ -686,20 +828,64 @@ struct SearchPage {
     .width(224)
     .height('100%')
     .justifyContent(FlexAlign.Start)
-    .padding({ right: 16, top: 16, bottom: 16 })
-    .margin({ left: 44, top: 18, bottom: 22 })
+    .padding({ right: 16, top: 0, bottom: 16 })
+    .margin({ left: 44 })
   }
 
   /** 右侧：结果区 */
+  /**
+   * 海报墙顶条：左边放提示（跳过不支持的站等），右边放结果摘要。
+   * 进度和「继续搜索」在左栏顶条，两半共用一条水平线。
+   */
   @Builder
-  resultPane() {
-    Column() {
+  headStrip() {
+    Row({ space: 6 }) {
       if (this.msg.length > 0) {
         Text(this.msg)
           .fontSize(13)
           .fontColor('#FF8A6B')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      } else {
+        Blank()
+      }
+      if (this.items.length > 0) {
+        Text(String(this.items.length) + ' 条' + (this.scanMeta.length > 0 ? '｜' : ''))
+          .fontSize(12.5)
+          .fontColor('#FFB37A')
+          .maxLines(1)
+      }
+      if (this.scanMeta.length > 0) {
+        Text(this.scanMeta)
+          .fontSize(12.5)
+          .fontColor('#FFB37A')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .width('100%')
+    .height(30)
+    .padding({ left: 24, right: 36 })
+    .margin({ top: 10, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  resultPane() {
+    Column() {
+      // 有搜索在跑、或刚跑完，顶上就挂这条进度；没搜过不占位
+      if (this.scanTotal > 0) {
+        this.headStrip()
+      }
+
+      // 提示平时在顶条左边；没搜索在跑（顶条不占位）时单独顶一行，别让错误信息丢掉
+      if (this.scanTotal === 0 && this.msg.length > 0) {
+        Text(this.msg)
+          .fontSize(13)
+          .fontColor('#FF8A6B')
           .width('100%')
-          .margin({ top: 14, left: 24 })
+          .margin({ top: 2, bottom: 8, left: 24 })
       }
 
       // 只有「还一条结果都没有」时才整块转圈；已经有结果就一边搜一边继续长新的，
@@ -733,6 +919,7 @@ struct SearchPage {
                 cardH: 264,
                 quality: this.qualityMap.get(QualityProbe.keyOf(
                   item.site_key ? item.site_key : '', String(item.vod_id))) ?? '',
+                siteLabel: this.siteLabelOf(item.site_key ? item.site_key : ''),
                 onSelect: () => this.goDetail(item)
               })
             }
@@ -741,7 +928,7 @@ struct SearchPage {
         .columnsTemplate('1fr 1fr 1fr 1fr')
         .columnsGap(16)
         .rowsGap(20)
-        .padding({ left: 24, right: 36, top: 14, bottom: 26 })
+        .padding({ left: 24, right: 36, top: 2, bottom: 26 })
         .layoutWeight(1)
         .scrollBar(BarState.Off)
         .cachedCount(4)
@@ -832,6 +1019,9 @@ struct SearchPage {
           }
           .width('100%')
           .layoutWeight(1)
+          // 默认 Center 对齐：左栏 height 100% 再带外边距时会整体上浮，
+          // 顶条就跟海报墙那条错开几 vp。两端都从顶部起排才对齐。
+          .alignItems(VerticalAlign.Top)
         }
         .layoutWeight(1)
         .height('100%')

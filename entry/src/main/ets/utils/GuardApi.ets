@@ -66,31 +66,29 @@ export class GuardApi {
    */
   static lastOrigin: string = '';
 
-  /** 取规则并准备执行环境；失败返回 false，调用方当作空结果 */
-  private static async ready(site: SiteCfg): Promise<boolean> {
-    try {
-      const rule: GuardRule | null = await GuardSite.ruleOf(site);
-      if (rule === null) {
-        guardWarn('rule missing: ' + site.name);
-        return false;
-      }
-      await guardNative.prepare(rule.rule);
-      guardLog('ready: ' + site.name);
-      return true;
-    } catch (e) {
-      const err = e as Error;
-      guardWarn('ready failed: ' + site.name + ' / ' + String(err.message));
-      return false;
+  /**
+   * 取规则并执行一次方法，返回原始 JSON（出错返回空串）。
+   *
+   * 「装规则」和「调用」必须交给 GuardNative 在同一个队列单元里完成：native 只有
+   * 一个 JS 上下文，拆成两次排队时聚合搜索的 8 条车道会互相换掉对方的规则，
+   * 于是一个明明能搜到片的站也报 drpy_source_unavailable。
+   */
+  private static async exec(site: SiteCfg, method: string, args: Object[],
+    before?: () => void): Promise<string> {
+    const rule: GuardRule | null = await GuardSite.ruleOf(site);
+    if (rule === null) {
+      guardWarn('rule missing: ' + site.name);
+      return '';
     }
-  }
-
-  /** 执行一次规则方法，出错返回空串（调用方一律当空结果处理） */
-  private static async invoke(method: string, args: Object[]): Promise<string> {
+    // 规则刚解包完才轮到它：解包本身的 HTTP 请求不该算进这次调用的观测里
+    if (before !== undefined) {
+      before();
+    }
     try {
-      return await guardNative.call(method, args);
+      return await guardNative.execute(rule.rule, method, args);
     } catch (e) {
       const err = e as Error;
-      guardWarn(method + ' failed: ' + String(err.message).slice(0, 1000));
+      guardWarn(method + ' failed: ' + site.name + ' / ' + String(err.message).slice(0, 1000));
       return '';
     }
   }
@@ -119,10 +117,7 @@ export class GuardApi {
   }
 
   static async getClasses(site: SiteCfg): Promise<VodClass[]> {
-    if (!await GuardApi.ready(site)) {
-      return [];
-    }
-    const raw: string = GuardApi.unwrap(await GuardApi.invoke('home', [true]));
+    const raw: string = GuardApi.unwrap(await GuardApi.exec(site, 'home', [true]));
     if (raw.length === 0) {
       return [];
     }
@@ -151,12 +146,9 @@ export class GuardApi {
 
   static async getList(site: SiteCfg, typeId: string, page: number): Promise<GuardListResult> {
     const empty: GuardListResult = { items: [], page: page, pageCount: 1, total: 0 };
-    if (!await GuardApi.ready(site)) {
-      return empty;
-    }
     const filter: Record<string, Object> = {};
     const args: Object[] = [typeId, page, true, filter];
-    const raw: string = GuardApi.unwrap(await GuardApi.invoke('category', args));
+    const raw: string = GuardApi.unwrap(await GuardApi.exec(site, 'category', args));
     if (raw.length === 0) {
       return empty;
     }
@@ -165,11 +157,8 @@ export class GuardApi {
 
   static async search(site: SiteCfg, wd: string, page: number): Promise<GuardListResult> {
     const empty: GuardListResult = { items: [], page: page, pageCount: 1, total: 0 };
-    if (!await GuardApi.ready(site)) {
-      return empty;
-    }
     const args: Object[] = [wd, false, page];
-    const raw: string = GuardApi.unwrap(await GuardApi.invoke('search', args));
+    const raw: string = GuardApi.unwrap(await GuardApi.exec(site, 'search', args));
     if (raw.length === 0) {
       return empty;
     }
@@ -212,13 +201,11 @@ export class GuardApi {
   }
 
   static async getDetail(site: SiteCfg, ids: string): Promise<VodDetail | null> {
-    if (!await GuardApi.ready(site)) {
-      return null;
-    }
     // 插件请求的 origin 只有它自己知道（域名写在字节码里）。详情这一轮开始清点，
     // 结束后取请求最多的那个 —— 需要开浏览器代过验证时用它拼站点页面地址。
-    guardHttpServer.resetOrigins();
-    const raw: string = GuardApi.unwrap(await GuardApi.invoke('detail', [ids]));
+    const raw: string = GuardApi.unwrap(await GuardApi.exec(site, 'detail', [ids], (): void => {
+      guardHttpServer.resetOrigins();
+    }));
     GuardApi.lastOrigin = guardHttpServer.topOrigin();
     if (raw.length === 0) {
       return null;
@@ -256,10 +243,7 @@ export class GuardApi {
    * 网盘分享链（mmshare://）与本身就是直链的情况原样返回，交给调用方判断。
    */
   static async play(site: SiteCfg, flag: string, id: string): Promise<string> {
-    if (!await GuardApi.ready(site)) {
-      return '';
-    }
-    const raw: string = GuardApi.unwrap(await GuardApi.invoke('play', [flag, id, []]));
+    const raw: string = GuardApi.unwrap(await GuardApi.exec(site, 'play', [flag, id, []]));
     if (raw.length === 0) {
       return '';
     }

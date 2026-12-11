@@ -46,6 +46,8 @@ export struct PosterCard {
   @Prop cardH: number = 200;
   /** 实测画质档位（4K / 1080P…）；'?' 表示探过但没拿到，空串表示本页没接探测 */
   @Prop quality: string = '';
+  /** 来源站点短名；只有聚合搜索传，其余页面留空 */
+  @Prop siteLabel: string = '';
   onSelect: () => void = () => {};
 
   aboutToAppear(): void {
@@ -271,7 +273,7 @@ export struct PosterCard {
           .height(this.cardH)
           .justifyContent(FlexAlign.Start)
           .alignItems(HorizontalAlign.Start)
-          .padding({ left: 8, top: 8 })
+          .padding({ left: 8, top: this.siteLabel.length > 0 ? 30 : 8 })
           .zIndex(10)
           .hitTestBehavior(HitTestMode.None)
         }
@@ -294,6 +296,31 @@ export struct PosterCard {
           .alignItems(HorizontalAlign.End)
           .padding({ right: 8, top: 8 })
           .zIndex(11)
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        // ---- 左上角：来源站点（聚合搜索才有）。年份这时候往下让一行 ----
+        // 注意：限宽只能加在文字上，不能加在整列上 —— 整列被 constraintSize 压窄后
+        // Stack 会把它居中，左边就空出一大截。
+        if (this.siteLabel.length > 0) {
+          Column() {
+            Text(this.siteLabel)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFD9BC')
+              .backgroundColor('#D6000000')
+              .borderRadius(5)
+              .padding({ left: 6, right: 6, top: 2, bottom: 3 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '72%' })
+          }
+          .width(this.w())
+          .height(this.cardH)
+          .justifyContent(FlexAlign.Start)
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 8, top: 8 })
+          .zIndex(12)
           .hitTestBehavior(HitTestMode.None)
         }
 
