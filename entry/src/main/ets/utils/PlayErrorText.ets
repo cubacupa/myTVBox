@@ -3,7 +3,51 @@
  * 原始报错与地址只写日志，不上屏：电视上那行长串既看不清也没法操作。
  */
 export class PlayErrorText {
-  static classify(msg: string, code: string): string {
+  /**
+   * 从播放地址里抠出真实文件后缀，用来把「格式不对」说成「格式不对（ISO）」。
+   * 网盘直链的路径段常是哈希、不带后缀，真名在 filename= 参数里（quark/alist 都这样），
+   * 所以先找 filename，再看路径结尾。
+   */
+  static extOf(url: string): string {
+    if (!url || url.length === 0) {
+      return '';
+    }
+    let name: string = url;
+    const q: number = name.indexOf('?');
+    const query: string = q >= 0 ? name.substring(q + 1) : '';
+    if (q >= 0) {
+      name = name.substring(0, q);
+      // filename=<name> 可能在任意 & 段里，且常被 URL 编码
+      const parts: string[] = query.split('&');
+      for (const p of parts) {
+        if (p.startsWith('filename=')) {
+          let raw: string = p.substring(9);
+          try {
+            raw = decodeURIComponent(raw);
+          } catch (e) {
+            // 编码坏了就用原样，够抠后缀了
+          }
+          name = raw;
+          break;
+        }
+      }
+    }
+    const slash: number = name.lastIndexOf('/');
+    if (slash >= 0) {
+      name = name.substring(slash + 1);
+    }
+    const dot: number = name.lastIndexOf('.');
+    if (dot <= 0 || dot === name.length - 1) {
+      return '';
+    }
+    let ext: string = name.substring(dot + 1).toLowerCase();
+    // 只认常见容器/压缩包后缀，避免把哈希点号里的杂串当格式报上去
+    const known: string[] = ['iso', 'mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'wmv',
+      'flv', 'webm', 'rmvb', 'rar', 'zip', '7z', 'm3u8', 'mp3', 'flac'];
+    return known.indexOf(ext) >= 0 ? ext.toUpperCase() : '';
+  }
+
+  static classify(msg: string, code: string, ext: string = ''): string {
     const s: string = (msg ?? '').toLowerCase();
     // 看门狗的文案里带「失效」，要先于 404 判断，否则会被说成地址过期
     if (s.includes('没有画面') || s.includes('12 秒')) {
@@ -28,7 +72,7 @@ export class PlayErrorText {
       return '域名解析失败';
     }
     if (s.includes('格式') || s.includes('format') || s.includes('codec') || s.includes('不支持') || s.includes('container')) {
-      return '这个片源的格式暂时播不了';
+      return ext.length > 0 ? 'Unsupported Format: ' + ext : '这个片源的格式暂时播不了';
     }
     if (s.includes('network') || s.includes('connect') || s.includes('连接') || s.includes('io error') || s.includes('无法开始播放')) {
       return '连不上片源';

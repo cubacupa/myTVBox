@@ -1655,7 +1655,7 @@ struct Player {
     this.clearFreeze();   // 全部线路都失败：错误信息盖上去，封面没意义了
     hilog.error(DOMAIN, TAG, 'play failed for good: %{public}s (code %{public}s) %{public}s',
       msg, code, url);
-    this.errMsg = PlayErrorText.classify(msg, code) + '\n'
+    this.errMsg = PlayErrorText.classify(msg, code, PlayErrorText.extOf(url)) + '\n'
       + (this.isLive
         ? '返回换个频道试试'
         : '返回换一条线路，或换一个站点再试')
