@@ -1,4 +1,4 @@
-import { router } from '@kit.ArkUI';
+import { router, LengthMetrics } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { AppState } from '../utils/AppState';
 import { SniffWeb } from '../components/SniffWeb';
@@ -752,12 +752,15 @@ struct Detail {
         .fontWeight(this.lastEp === ep.name ? FontWeight.Medium : FontWeight.Normal)
         .fontColor(this.lastEp === ep.name ? '#FFB37A'
           : (this.watchedEps.indexOf(ep.name) >= 0 ? '#7A7A86' : '#C9C9D4'))
-        .maxLines(1)
+        .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.Center)
-        .width('100%')
     }
-    .width('100%')
+    // 胶囊正好包住片名：内容多长就多宽，短集名给 96 保可点区，长名上限 520 防撑满整行。
+    // Text 不设 width('100%')，否则循环依赖父宽会把单个胶囊撑到整行。
+    .constraintSize({ minWidth: 96, maxWidth: 520 })
+    .flexShrink(0)
+    .padding({ left: 12, right: 12 })
     .height(60)
     .justifyContent(FlexAlign.Center)
     .borderRadius(14)
@@ -1114,21 +1117,22 @@ struct Detail {
                 .fontSize(14)
                 .fontColor('#8E8E9A')
             } else {
-              Grid() {
-                ForEach(this.eps(), (ep: VodEpisode, idx: number) => {
-                  GridItem() {
+              // 流式排布：胶囊宽度随片名自适应，长文件名（如 2160p...iso）撑满整行显示两行，
+              // 短集名仍挤成一行多个。原来定死 11 列 Grid，一格 95px，长名字全被截掉。
+              Scroll() {
+                Flex({ wrap: FlexWrap.Wrap,
+                  space: { main: LengthMetrics.px(12), cross: LengthMetrics.px(12) },
+                  alignItems: ItemAlign.Start }) {
+                  ForEach(this.eps(), (ep: VodEpisode, idx: number) => {
                     this.epCell(ep, idx)
-                  }
-                  // key 必须带上线路号：两条线路的集名完全一样（第01集…），
-                  // 只用集名做 key 会复用节点，切线路后点开还是上一条线路的地址
-                }, (ep: VodEpisode, idx: number) => String(this.lineIdx) + '-' + ep.name + String(idx)
-                  + (this.lastEp === ep.name ? 'L' : (this.watchedEps.indexOf(ep.name) >= 0 ? 'W' : '')))
+                    // key 必须带上线路号：两条线路的集名完全一样（第01集…），
+                    // 只用集名做 key 会复用节点，切线路后点开还是上一条线路的地址
+                  }, (ep: VodEpisode, idx: number) => String(this.lineIdx) + '-' + ep.name + String(idx)
+                    + (this.lastEp === ep.name ? 'L' : (this.watchedEps.indexOf(ep.name) >= 0 ? 'W' : '')))
+                }
+                .width('100%')
               }
-              .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr')
-              .columnsGap(12)
-              .rowsGap(12)
-              // 按实际行数给高度：满 10 集一行，最多两行（格 60 + 行距 12）。
-              // 原来固定 148，6 集的片子只有一行，下面白白空出 88。
+              // 最多两行高，超出的集在 Scroll 内部滚，不把详情页撑出屏幕
               .height(this.epsGridH())
               .width('100%')
               .scrollBar(BarState.Off)
