@@ -239,7 +239,8 @@ DevEco 或 SDK 装在非默认位置时，用 `-DevEco` / `-SdkRoot` / `-JavaHom
 
 1. 在「点播源」填一个配置地址（例如你自己的苹果CMS 接口，或一份 `{"sites":[...]}` 配置）；
 2. 需要直播就单独填「直播源」，可填 m3u / txt / 带 `lives` 的配置；
-3. 要听网络电台就填「电台源」，地址可以指向本仓库的 `radio/stations.json`（或其镜像地址），
+3. 要听网络电台就填「电台源」，地址可以指向本仓库的电台表
+   `https://raw.githubusercontent.com/cubacupa/myTVBox/main/radio/stations.json`，
    也支持 m3u / txt / pls 播放列表；电台表会落盘缓存，之后进电台页不用再联网；
 4. 载入后回首页即可浏览。
 
