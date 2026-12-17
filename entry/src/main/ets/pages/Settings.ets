@@ -15,6 +15,7 @@ import { DoubanAuth } from '../utils/DoubanAuth';
 import { NetDiskLogin } from '../utils/NetDiskLogin';
 import { HttpUtil } from '../utils/HttpUtil';
 import { pushServer } from '../utils/PushServer';
+import { RadioApi } from '../utils/RadioApi';
 import { loadRuleSite } from '../utils/KazumiRuleApi';
 import { QrView } from '../components/QrView';
 import { SideNav } from '../components/SideNav';
@@ -63,6 +64,8 @@ struct Settings {
   @State liveName: string = '';
   @State liveAutoName: string = '';
   @State liveOwn: boolean = false;
+  // ---- 电台源 ----
+  @State radioAddr: string = '';
 
   @State saved: SavedApi[] = [];
   @State sites: SiteCfg[] = [];
@@ -163,6 +166,7 @@ struct Settings {
     } catch (e) {
       this.say((e as Error).message);
     }
+    RadioApi.init(ctx);
     this.repos = AppState.repos;
     this.buildRows();
     this.sync();
@@ -177,6 +181,7 @@ struct Settings {
     this.liveAddr = AppState.liveUrl;
     this.liveName = AppState.liveName;
     this.liveAutoName = AppState.liveName;
+    this.radioAddr = RadioApi.sourceUrl();
     this.sites = AppState.vodSites();
     this.bgmSites = AppState.bgmSites();
     this.bgmGoneN = BgmSiteStore.goneCount();
@@ -303,6 +308,8 @@ struct Settings {
       if (this.pushTarget === 'live') {
         this.liveAddr = v;
         this.suggestLiveName();
+      } else if (this.pushTarget === 'radio') {
+        this.radioAddr = v;
       } else if (this.pushTarget === 'rule') {
         this.ruleText = v;
       } else {
@@ -462,6 +469,60 @@ struct Settings {
     this.liveAddr = '';
     this.liveName = '';
     this.liveAutoName = '';
+  }
+
+  // ---------- 电台源 ----------
+
+  private async loadRadioSrc(): Promise<void> {
+    if (this.busy.length > 0) {
+      return;
+    }
+    const u: string = this.radioAddr.trim();
+    if (u.length === 0) {
+      this.say('先填电台源地址');
+      return;
+    }
+    this.busy = 'radio';
+    this.say('正在拉取电台源…');
+    const ctx = getContext(this) as common.Context;
+    try {
+      RadioApi.init(ctx);
+      const err: string = await RadioApi.setSource(ctx, u);
+      if (err.length > 0) {
+        this.say('电台源载入失败：' + err);
+      } else {
+        this.say('电台源已导入，共 ' + RadioApi.sourceCount() + ' 个台');
+      }
+    } catch (e) {
+      this.say('电台源载入失败：' + (e as Error).message);
+    } finally {
+      this.busy = '';
+      this.sync();
+    }
+  }
+
+  private clearRadioSrc(): void {
+    const ctx = getContext(this) as common.Context;
+    RadioApi.init(ctx);
+    RadioApi.clearSource(ctx);
+    this.radioAddr = '';
+    this.say('已清空电台源');
+    this.sync();
+  }
+
+  /** 电台源卡片的状态行：已导入多少台 / 未设置 */
+  private radioStatus(): string {
+    // 读一下 busy：拉取期间 → 完成时 busy 变回 ''，这行文字才会跟着重算
+    if (this.busy === 'radio') {
+      return '正在拉取电台源…';
+    }
+    const u: string = this.radioAddr.trim();
+    if (u.length === 0) {
+      return '当前：未设置电台源';
+    }
+    const n: number = RadioApi.sourceCount();
+    const age: string = RadioApi.ageText();
+    return '当前：' + n.toString() + ' 个台' + (age.length > 0 ? ' · ' + age : '');
   }
 
   // ---------- 改名 / 删除 ----------
@@ -863,7 +924,7 @@ struct Settings {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .constraintSize({ maxWidth: 220 })
-        Text('点播源与直播源各存一份，改完立刻生效')
+        Text('点播源、直播源、电台源各存一份，改完立刻生效')
           .fontSize(12.5)
           .fontColor('#7E7E8A')
       }
@@ -1520,7 +1581,54 @@ struct Settings {
               .backgroundColor(C_CARD)
               .borderRadius(20)
               .border({ width: 1, color: C_LINE })
-              // ---------- 家长锁 + 账号：并排各占一半，跟在直播源下面 ----------
+
+              // ---------- 电台源：网络电台表不内置，填地址拉一份或手机推送 ----------
+              Column() {
+                this.section('电台源 · 网络电台')
+
+                TextInput({ text: this.radioAddr, placeholder: '电台源地址：json / m3u / txt / pls 直链' })
+                  .width('100%')
+                  .height(46)
+                  .fontSize(14)
+                  .fontColor('#FFFFFF')
+                  .placeholderColor('#5C5C68')
+                  .placeholderFont({ size: 14, weight: FontWeight.Normal })
+                  .backgroundColor(C_INPUT)
+                  .borderRadius(12)
+                  .border({ width: 1, color: '#20212A' })
+                  .padding({ left: 14, right: 14 })
+                  .onChange((v: string) => { this.radioAddr = v; })
+
+                Row() {
+                  Blank()
+                  Button(this.busy === 'radio' ? '载入中…' : '载入')
+                    .height(BTN_H).fontSize(13).fontColor('#150A04').backgroundColor('#FF8A3D')
+                    .borderRadius(BTN_R)
+                    .onClick(() => { this.loadRadioSrc(); })
+                  Button('清空')
+                    .height(BTN_H).fontSize(13).fontColor('#B9B9C4').backgroundColor('#232530')
+                    .borderRadius(BTN_R).margin({ left: 10 })
+                    .onClick(() => { this.clearRadioSrc(); })
+                  Button('手机推送')
+                    .height(BTN_H).fontSize(13).fontColor('#8ED0FF').backgroundColor('#152B33')
+                    .borderRadius(BTN_R).margin({ left: 10 })
+                    .onClick(() => { this.openPush('radio'); })
+                }
+                .width('100%')
+                .margin({ top: 10 })
+
+                Text(this.radioStatus())
+                  .fontSize(13)
+                  .fontColor('#8E8E9A')
+                  .width('100%')
+                  .margin({ top: 6 })
+              }
+              .width('100%')
+              .padding({ left: 20, right: 20, top: 6, bottom: 18 })
+              .backgroundColor(C_CARD)
+              .borderRadius(20)
+              .border({ width: 1, color: C_LINE })
+              // ---------- 家长锁 + 账号：并排各占一半，跟在电台源下面 ----------
               // 用 Flex 而不是 Row：Row 的交叉轴不支持 Stretch，两张卡会一高一矮
               Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Stretch }) {
                 // 家长锁：状态贴标题行居右
@@ -1744,7 +1852,8 @@ struct Settings {
         Column() {
           Column() {
             Text(this.pushTarget === 'live' ? '手机推送 · 直播源'
-              : (this.pushTarget === 'rule' ? '手机推送 · Kazumi 规则' : '手机推送 · 点播源'))
+              : (this.pushTarget === 'rule' ? '手机推送 · Kazumi 规则'
+                : (this.pushTarget === 'radio' ? '手机推送 · 电台源' : '手机推送 · 点播源')))
               .fontSize(19).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
 
             if (this.pushErr.length > 0) {

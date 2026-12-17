@@ -19,8 +19,6 @@ import { RadioApi } from './RadioApi';
  */
 
 const F_CACHE: string = 'tvbox_radio_epg.json';
-const URL_EPG: string = 'https://cooltv.top/epg.json';
-const BASE: string = 'https://cooltv.top';
 const UA: string =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
 
@@ -107,10 +105,15 @@ export class RadioEpg {
     if (RadioEpg.hasData() && RadioEpg.isFresh()) {
       return false;
     }
+    // 节目单不内置：电台源 JSON 顶层写了 epg 才拉，没写就一直用本地已有的
+    const epgUrl: string = RadioApi.epgUrl();
+    if (epgUrl.length === 0) {
+      return false;
+    }
     RadioEpg.loading = true;
     try {
       // 整份 6.5MB，默认 12 秒读取超时不够用，这里放宽到 60 秒
-      const text: string = await HttpUtil.getTextWithTimeout(URL_EPG, BASE + '/', UA, 15000, 60000);
+      const text: string = await HttpUtil.getTextWithTimeout(epgUrl, '', UA, 15000, 60000);
       console.info('RADIO_EPG fetch ok, chars=' + text.length);
       const raw = JSON.parse(text) as RawPack;
       if (raw === null || raw.channels === undefined || raw.data === undefined) {

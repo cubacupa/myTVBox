@@ -273,7 +273,9 @@ struct RadioPage {
       this.tip = '正在准备电台列表…';
       const err: string = await RadioApi.load(this.ctx as common.Context, false);
       if (err.length > 0 && !RadioApi.has()) {
-        this.err = '电台列表加载失败：' + err;
+        this.err = err === '还没有设置电台源'
+          ? '还没有导入电台源，到设置页「电台源」填入地址'
+          : ('电台列表加载失败：' + err);
         this.tip = '';
         this.loading = false;
         return;
