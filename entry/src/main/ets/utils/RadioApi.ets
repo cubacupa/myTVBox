@@ -10,7 +10,7 @@ import { FileStore } from './FileStore';
  * 之后进页面只读本地文件，不再等网络。
  *
  * 认四种格式：
- *   · JSON —— {"stations":[...]}（radio/stations.json 的格式）；也认裸数组，
+ *   · JSON —— {"stations":[...]}；也认裸数组，
  *            以及 {"data":[...]} 这种 stream_url 用分号拼多条线路的总表
  *   · M3U / M3U8 —— #EXTINF 的 group-title 当分类、tvg-logo 当台标，同名多行合并成多条线路
  *   · PLS —— [playlist] 的 FileN / TitleN
