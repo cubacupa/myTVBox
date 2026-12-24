@@ -3,7 +3,12 @@
 一个跑在 **HarmonyOS NEXT 智慧屏电视**上的 TVBox 形态客户端：填入你自己的**配置地址**（JSON 接口），
 即可浏览多站点海报墙、切换线路、选集播放，并解析直播频道表。
 
-**v2.3.0 重点更新：支持门禁站（type 3）与网盘站。** 配置里的 `type 3` 站点不再一律被过滤——
+**v2.4.0 重点更新：支持 E-AC3 / DTS / TrueHD 音轨。** 系统 AVPlayer 遇到这类音轨只能出画面、
+没有声音；现在检测到整片音轨都是本机解不了的编码时，会自动切到内置的 **libmpv** 播放内核接管，
+**画面和声音都有**。暂停、快进、点进度条、倍速、续播、播完自动下一集全部照常；系统能解的片源仍然
+走 AVPlayer，不受影响。详见[第六节](#六已知限制)。
+
+**v2.3.0 更新：支持门禁站（type 3）与网盘站。** 配置里的 `type 3` 站点不再一律被过滤——
 加壳型（wex）站点可以在 App 自带的 JS 引擎里跑规则，站点列表、分类、详情、搜索都能用；
 详情页的网盘线路会自动展开目录，支持夸克 / UC / 百度 / 阿里云盘 / 115，扫码登录你自己的账号即可转存播放。
 详见[第二节](#二能跑哪些站点)。
@@ -33,7 +38,7 @@
 | **门禁站（type 3）** | 配置里加壳型的 `type 3` 站点不再被过滤：规则在 App 自带的 JS 引擎里执行，站点列表、分类、详情、搜索都和普通采集站一样能用；规则按站点缓存，第二次进入直接出内容 |
 | **网盘站** | 详情页线路区直接列出网盘分享（夸克 / UC / 百度 / 阿里云盘 / 115），自动展开网盘目录，点文件就播；播放前把分享转存进你自己的网盘账号，缓存播完自动清理 |
 | 豆瓣评分 + 海报 | 站点没海报时从豆瓣补图并取评分，本地缓存；可登录豆瓣提高配额，**默认未登录** |
-| 详情 / 播放 | 多线路切换、选集、收藏、看过的集变暗；`AVPlayer + XComponent` 播放，支持续播、点进度条跳转、倍速、快进退、上/下集、播完自动连播、实际大小 / 全屏切换；**MKV 内嵌字幕可显示 / 切换 / 关闭，多音轨可切**（文本类字幕；语言名从 MKV 头读） |
+| 详情 / 播放 | 多线路切换、选集、收藏、看过的集变暗；双内核播放：系统 `AVPlayer` 为主，整片音轨是 E-AC3 / DTS / TrueHD 等本机解不了的编码时自动切到内置的 **libmpv**，支持续播、点进度条跳转、倍速、快进退、上/下集、播完自动连播、实际大小 / 全屏切换；**MKV 内嵌字幕可显示 / 切换 / 关闭，多音轨可切**（文本类字幕；语言名从 MKV 头读） |
 | 直播 | 解析 txt 频道表（`#genre#`）与 m3u；同名频道按 `tvg-id` 合并成多线路，点开自动试线路；频道收藏、已看标记 |
 | 网络电台 | 电台表**不内置**，设置页「电台源」填一个地址即导入（JSON / M3U / TXT / PLS 均可）；按分类浏览、搜索、收藏、最近播放、节目单 |
 | 家长锁 | 4 位 PIN 隐藏分类名含敏感词的分类，解锁有效期 30 分钟；点播分类与播放历史两份独立解锁态。**PIN 不存明文**：本地只保存随机盐 + 迭代 SHA-256 摘要，连续错 5 次锁定 60 秒 |
@@ -259,7 +264,10 @@ DevEco 或 SDK 装在非默认位置时，用 `-DevEco` / `-SdkRoot` / `-JavaHom
 - **MKV 内嵌字幕 / 音轨的可用范围有限**：文本类字幕（`S_TEXT/UTF8`，即 SRT）能显示、能切换、能关闭；
   PGS 图片字幕、ASS 特效字幕拿不到文本，只能当没有。「关闭字幕」是软件层关（引擎的 `deselectTrack`
   在字幕轨上会抛错且之后无法恢复），切轨本身走引擎。多音轨能切，但**能不能出声取决于设备解码器**——
-  实测这台电视有 AC3 / AAC，没有 E-AC3 / DTS / TrueHD，选到后两者就是静音，App 侧无法补。
+  实测这台电视有 AC3 / AAC，没有 E-AC3 / DTS / TrueHD。整片音轨都是后三者时，App 会自动改用
+  内置的 **libmpv** 内核播放：声音、画面、暂停 / 跳转 / 倍速 / 续播 / 自动连播都正常；H.264 由 libmpv
+  软解，HEVC / AV1 / VP9 走硬解。libmpv 接管时，外挂字幕（软件自绘）照常显示，内封字幕轨与多音轨
+  切换不提供；直播与纯音频不走这条兜底。若 libmpv 也没能起播，会回落到「有画面、无声 + 提示」。
   字幕轨的语言名 / 轨道名由 `utils/MkvTracks.ets` 直接读 MKV 头得到（引擎对 MKV 一律返回空）；
   只有本地缓存过片源时能读，纯远程直连时菜单显示「字幕 N」。
 - **纯 dex/jar 形态的 spider 站点不支持**，只支持加壳型（type 3），见第二节。
@@ -289,8 +297,11 @@ entry/src/main/ets/
                     RatingStore 评分 / PinStore 家长锁 / PlayProgress 进度
                     MkvTracks 读 MKV 内嵌字幕与音轨信息 / PushServer 手机推送
                     LocalPrefetch 本地预取（网盘直链边下边播）
+                    MpvEngine libmpv 播放内核桥（E-AC3 / DTS / TrueHD 双引擎兜底）
                     RadioApi 电台源解析 / RadioPlayer 电台播放 / RadioEpg 节目单
 
+entry/libs/arm64-v8a/libmpv.so   预编译的 mpv 播放内核（见 THIRD_PARTY_NOTICES.md）
+entry/src/main/cpp/tvbox_mpv.cpp libmpv 的 NAPI 桥（init / load / pause / seek / 属性读取）
 ```
 
 配置 JSON 的字段含义与原版 TVBox 一致，`model/TvBoxModels.ets` 里有完整注释。
@@ -323,6 +334,12 @@ entry/src/main/ets/
 本工程包含改编自 [Marco Movie](https://github.com/Pilipala9919/MarcoMovie)（Copyright (C) 2026 Pilipala）
 的脚本宿主与站点适配器（`entry/src/main/resources/rawfile/catpaw/`），以及它上游的 drpy 运行时
 （LGPL-3.0-only）与 QuickJS（MIT）。这些部分继续归各自作者所有，本工程整体因此按 GPL-3.0-only 发布。
+
+本工程还随包分发预编译的 **libmpv.so**（mpv 播放内核，取自 [yucen-z/Oplayer](https://github.com/yucen-z/Oplayer)，
+该工程按 **AGPL-3.0** 发布；其中的 FFmpeg 以 LGPL-3.0 方式编译），用于 E-AC3 / DTS / TrueHD 音轨的
+双引擎兜底。AGPL-3.0 第 13 条允许与 GPL-3.0 作品结合，本工程对应源码已在仓库完整公开；若修改
+libmpv.so 或本工程代码后再分发，请同样保留源码与许可声明。
+
 逐项的版本、来源、许可与修改说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [NOTICE](NOTICE)。
 
 二次分发请保留上述版权与许可声明，并同时提供完整对应源码。
