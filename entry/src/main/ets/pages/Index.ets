@@ -138,7 +138,7 @@ struct Index {
   @State sortAsc: boolean = false;
   /** 海报墙滚动条：切换排序/方向后回顶部 */
   private gridScroller: Scroller = new Scroller();
-  /** 已收进 Default 的站点 api（规范化后），顶栏按钮和站点浮层都读它 */
+  /** 已收进 Default 的站点 api（规范化后），站点浮层读它 */
   @State myApis: string[] = [];
   /** 每次收集/移出自增，用来强制站点浮层的 ForEach 重建（key 里带上） */
   @State myRev: number = 0;
@@ -205,24 +205,6 @@ struct Index {
     const ctx = getContext(this) as common.Context;
     this.myApis = MySitesStore.apis(ctx);
     this.myRev++;
-  }
-
-  /** 顶栏第 4 个按钮的文字：跟着当前站点与收集状态走 */
-  private collectLabel(): string {
-    const s: SiteCfg | null = AppState.currentSite;
-    if (s === null) {
-      return '';
-    }
-    return this.inMySites(s.api) ? '已在 Default' : '收进 Default';
-  }
-
-  /** 顶栏「收进 Default」按钮的图标：已收用对勾，未收用加号 */
-  private collectIcon(): Resource {
-    const s: SiteCfg | null = AppState.currentSite;
-    if (s !== null && this.inMySites(s.api)) {
-      return $r('sys.symbol.checkmark_circle');
-    }
-    return $r('sys.symbol.plus_circle');
   }
 
   private mySiteLabel(s: SiteCfg): string {
@@ -296,16 +278,6 @@ struct Index {
     this.applyTops(this.allTops);
     this.applySubs(this.allSubs);
     this.showToast('已解锁：受限分类 30 分钟内可见，到期自动上锁');
-  }
-
-  /** 顶栏按钮：对当前正在出内容的站点一键收集 */
-  private toggleCurrent(): void {
-    const s: SiteCfg | null = AppState.currentSite;
-    if (s === null) {
-      this.showToast('当前没有可用站点');
-      return;
-    }
-    this.toggleMySite(s);
   }
 
   /**
@@ -1179,8 +1151,6 @@ struct Index {
     } else if (id === 'sites') {
       this.showSites = true;
       this.refreshSiteAtEnd();
-    } else if (id === 'collect') {
-      this.toggleCurrent();
     }
   }
 
@@ -1229,13 +1199,32 @@ struct Index {
   private refreshSiteAtEnd(): void {
     const n: number = this.sites.length;
     const content: number = n === 0 ? 0 : n * 43 + (n - 1) * 6;
-    this.siteAtEnd = content <= this.siteListMax();
+    if (content <= this.siteListMax()) {
+      this.siteAtEnd = true;
+      return;
+    }
+    // 列表从当前站那一行起排，一打开就已经到底时不该再挂底部渐隐
+    const rows: number = Math.floor((this.siteListMax() + 6) / 49);
+    this.siteAtEnd = this.siteStartIdx() + rows >= n;
   }
 
   /** 浮层列表的最大高度：屏幕高减去浮层顶部位置和它自己的固定部分 */
   private siteListMax(): number {
     const h: number = this.winH - SITE_POP_Y - SITE_POP_CHROME;
     return h < SITE_LIST_MIN ? SITE_LIST_MIN : h;
+  }
+
+  /**
+   * 下拉列表的起始行：让当前站直接落在视口里，不用每次从头翻几十条。
+   * 上面留一条做上下文，别让当前站紧贴顶边看着像「列表第一条就是它」。
+   */
+  private siteStartIdx(): number {
+    for (let i = 0; i < this.sites.length; i++) {
+      if (this.sites[i].key === this.siteKey) {
+        return i > 0 ? i - 1 : 0;
+      }
+    }
+    return 0;
   }
 
   /**
@@ -1492,7 +1481,6 @@ struct Index {
             this.activeFilterCount() > 0 ? '筛选 ' + this.activeFilterCount().toString() : '筛选',
             $r('sys.symbol.line_3_horizontal'))
           this.siteButton()
-          this.topAction('collect', this.collectLabel(), this.collectIcon())
         }
       }
       .width('100%')
@@ -1689,7 +1677,7 @@ struct Index {
           .margin({ bottom: 9 })
 
           Stack({ alignContent: Alignment.Bottom }) {
-            List({ space: 6 }) {
+            List({ space: 6, initialIndex: this.siteStartIdx() }) {
               ForEach(this.sites, (s: SiteCfg) => {
                 ListItem() {
                   Row() {
