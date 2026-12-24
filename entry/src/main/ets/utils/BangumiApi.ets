@@ -55,6 +55,10 @@ function sources(): string[] {
 /** 封面代理：只传 host+path，不带协议头（wsrv.nl 的约定） */
 const IMG_PROXY: string = 'https://wsrv.nl/?url=';
 
+/** 请求镜像用的 UA（Cloudflare 对空 UA 更挑剔） */
+const UA: string = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
 /** 一周七天的中文短名，索引 0 对应周一 */
 const WEEK_CN: string[] = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
@@ -321,26 +325,36 @@ export class BangumiApi {
     HttpUtil.preferHttps('api.kazumi.fyi');
     let lastErr: string = '';
     for (const url of sources()) {
-      try {
-        const t0: number = Date.now();
-        const text: string = await HttpUtil.getText(url);
-        const head: string = text.length > 160 ? text.substring(0, 160) : text;
-        hilog.info(DOMAIN, TAG, 'source ok %{public}s len=%{public}d ms=%{public}d head=%{public}s',
-          url, text.length, Date.now() - t0, head);
-        const days: BgmDay[] = BangumiApi.parse(text);
-        let total: number = 0;
-        for (const d of days) {
-          total += d.items.length;
+      // 镜像在国内线路上的耗时很不稳：TLS 握手 0.5~13 秒，整包 160KB 十几秒到一分钟都出现过。
+      // 默认 15 秒读超时必掐断，这里放宽到 45 秒并重试一次。
+      // 两个官方源被 DNS 污染，给 6 秒快速判死，别让用户白等 30 秒。
+      const mirror: boolean = url.indexOf('api.kazumi.fyi') >= 0;
+      const tries: number = mirror ? 2 : 1;
+      const connect: number = mirror ? 15000 : 6000;
+      const read: number = mirror ? 45000 : 6000;
+      for (let i = 0; i < tries; i++) {
+        try {
+          const t0: number = Date.now();
+          const text: string = await HttpUtil.getTextWithTimeout(url, 'https://kazumi.fyi/', UA, connect, read);
+          const head: string = text.length > 160 ? text.substring(0, 160) : text;
+          hilog.info(DOMAIN, TAG, 'source ok %{public}s len=%{public}d ms=%{public}d head=%{public}s',
+            url, text.length, Date.now() - t0, head);
+          const days: BgmDay[] = BangumiApi.parse(text);
+          let total: number = 0;
+          for (const d of days) {
+            total += d.items.length;
+          }
+          if (total === 0) {
+            lastErr = '解析后没有任何条目（结构不认识）';
+            break;
+          }
+          hilog.info(DOMAIN, TAG, 'parsed %{public}d items from %{public}s', total, url);
+          return days;
+        } catch (e) {
+          lastErr = (e as Error).message;
+          hilog.error(DOMAIN, TAG, 'source fail %{public}s: %{public}s (try %{public}d)',
+            url, lastErr, i + 1);
         }
-        if (total === 0) {
-          lastErr = '解析后没有任何条目（结构不认识）';
-          continue;
-        }
-        hilog.info(DOMAIN, TAG, 'parsed %{public}d items from %{public}s', total, url);
-        return days;
-      } catch (e) {
-        lastErr = (e as Error).message;
-        hilog.error(DOMAIN, TAG, 'source fail %{public}s: %{public}s', url, lastErr);
       }
     }
     throw new Error(lastErr.length > 0 ? lastErr : '所有源都失败');

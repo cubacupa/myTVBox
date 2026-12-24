@@ -112,13 +112,14 @@ struct Bangumi {
       this.ensureSel();
       return;
     }
-    const disk: BgmDay[] = this.readCache();
+    const disk: BgmDay[] = this.readCache(true);
     if (disk.length > 0) {
       weekCache = disk;
-      weekAt = Date.now();
+      // 标成「过期」：网络这轮若没拉到，下次进页面还会再试
+      weekAt = Date.now() - CACHE_TTL_MS;
       this.days = disk;
       this.ensureSel();
-      // 盘上有就先用，网络结果到了再替换（不阻塞首屏）
+      // 盘上有（哪怕过期）就先用，网络结果到了再替换；拉不到也不至于白屏
       this.load();
       return;
     }
@@ -130,7 +131,8 @@ struct Bangumi {
     if (this.tab === 1 && this.libSig.length === 0 && this.bgmKey.length > 0) {
       this.loadLib(1);
     }
-    if (this.days.length > 0) {
+    // 有数据且是刚拉到的就不重拉；旧数据（上次网络失败留下的）进页面时再试一次
+    if (this.days.length > 0 && (Date.now() - weekAt) < CACHE_TTL_MS) {
       return;
     }
     this.load();
@@ -220,8 +222,8 @@ struct Bangumi {
 
   // ---------- 日历数据 ----------
 
-  /** 读盘上的周历缓存，过期返回空 */
-  private readCache(): BgmDay[] {
+  /** 读盘上的周历缓存；allowStale 为真时过期也认（网络拉不到时拿来保底） */
+  private readCache(allowStale: boolean): BgmDay[] {
     try {
       const ctx = getContext(this) as common.Context;
       const text: string = FileStore.readText(ctx, CACHE_FILE);
@@ -232,7 +234,7 @@ struct Bangumi {
       if (c === null || c.d === undefined || c.d.length === 0) {
         return [];
       }
-      if (Date.now() - c.t > DISK_TTL_MS) {
+      if (!allowStale && Date.now() - c.t > DISK_TTL_MS) {
         return [];
       }
       this.srcName = '共 ' + this.countOf(c.d).toString() + ' 部';
@@ -302,8 +304,22 @@ struct Bangumi {
       weekSrc = this.srcName;
       hilog.info(0x0000, 'TVBOX_BGM', 'week loaded total=%{public}d', total);
     } catch (e) {
-      this.err = (e as Error).message;
-      hilog.error(0x0000, 'TVBOX_BGM', 'week failed: %{public}s', this.err);
+      const msg: string = (e as Error).message;
+      hilog.error(0x0000, 'TVBOX_BGM', 'week failed: %{public}s', msg);
+      // 手里已经有数据（刚在显示的旧缓存）就不换成错误卡，保留列表
+      if (this.days.length === 0) {
+        const stale: BgmDay[] = this.readCache(true);
+        if (stale.length > 0) {
+          weekCache = stale;
+          weekAt = Date.now() - CACHE_TTL_MS;
+          this.days = stale;
+          this.ensureSel();
+          hilog.info(0x0000, 'TVBOX_BGM', 'week fallback to stale cache total=%{public}d',
+            this.countOf(stale));
+        } else {
+          this.err = msg;
+        }
+      }
     } finally {
       this.loading = false;
     }
