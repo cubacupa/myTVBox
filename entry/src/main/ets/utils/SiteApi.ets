@@ -210,6 +210,43 @@ export class SiteApi {
     await SiteApi.expandShareLines(d);
   }
 
+  /**
+   * 规则站（订阅里的 App 类站，「秒播」那批）分集给的是站内 id，不是地址。
+   * 起播前必须回规则里过一遍 play 才能换成真实播放地址。
+   */
+  static async play(site: SiteCfg | null, flag: string, id: string): Promise<string> {
+    if (site === null || !GuardSite.isGuard(site)) {
+      return '';
+    }
+    return SiteApi.unwrapProxyForm(await GuardApi.play(site, flag, id));
+  }
+
+  /**
+   * 规则里的播放地址可能被拼成「&url=<编码>」这种残形：适配器用 getProxy() 兜一个
+   * 本地代理前缀，而本机没有这个代理（返回空串），拼出来就只剩参数段。
+   * 单文件直链能直接还原；多段拼接（带 fmt/dur）没有代理就拼不出可播的清单，
+   * 这里给空串，让播放页照实说「换条线路」，别在错误地址上白等几十秒。
+   */
+  private static unwrapProxyForm(u: string): string {
+    const s: string = (u ?? '').trim();
+    if (!s.startsWith('&')) {
+      return s;
+    }
+    const q: string = s.substring(1);
+    if (/(?:^|&)fmt=/.test(q)) {
+      return '';
+    }
+    const m: RegExpExecArray | null = /(?:^|&)url=([^&]+)/.exec(q);
+    if (m === null) {
+      return s;
+    }
+    try {
+      return decodeURIComponent(m[1]);
+    } catch (e) {
+      return s;
+    }
+  }
+
   private static async fetchDetail(site: SiteCfg, ids: string): Promise<VodDetail | null> {
     if (GuardSite.isGuard(site)) {
       return await GuardApi.getDetail(site, ids);
@@ -312,15 +349,49 @@ export class SiteApi {
   }
 
   /**
-   * 网盘分享的文件名 → 选集胶囊文案：原样显示，含扩展名。
+   * 网盘文件名 → 选集胶囊文案。
    *
-   * 画质/音轨/封装（2160p · DDP5.1 · iso）决定这台电视能不能播，必须在选集里就看见，
-   * 不能缩成「正片」「4K」「2026」——那样只能点进去报错后才知道原因。
-   * 剧集文件名自带 S01E02 / 第01集 的区分度，也不需要缩写。
-   * 胶囊会按名字长度自适应宽度、两行显示，长名字不会被截掉（见 Detail.epCell）。
+   * 认得出集号的只留集号（S01E01 / 第3集），长串的发布组/画质/音轨后缀在选集里
+   * 没有辨识价值只会把格子撑爆；认不出集号的（正片 / 电影名）仍原样显示全名。
    */
   private static epNames(files: string[]): string[] {
-    return files.slice();
+    const out: string[] = [];
+    for (const f of files) {
+      out.push(SiteApi.epLabel(f));
+    }
+    return out;
+  }
+
+  private static epLabel(nm: string): string {
+    const src: string = nm ?? '';
+    if (src.length === 0) {
+      return src;
+    }
+    const slash: number = Math.max(src.lastIndexOf('/'), src.lastIndexOf('\\'));
+    const base: string = slash >= 0 ? src.substring(slash + 1) : src;
+    // 第3集 / 第三集 / 第 12 话
+    const cn: RegExpExecArray | null = /第\s*[\d一二三四五六七八九十百零〇]+\s*[集话話期回部]/.exec(base);
+    if (cn !== null) {
+      return cn[0].replace(/\s+/g, '');
+    }
+    // S01E01
+    const se: RegExpExecArray | null = /[Ss]\d{1,2}\s*[Ee]\d{1,4}/.exec(base);
+    if (se !== null) {
+      return se[0].replace(/\s+/g, '').toUpperCase();
+    }
+    // EP01 / E01（前面不能紧贴字母数字，免得误吞片名或编码里的字符）
+    const ep: RegExpExecArray | null = /(?:^|[^A-Za-z0-9])(EP?\d{1,4})(?![0-9])/i.exec(base);
+    if (ep !== null) {
+      return ep[1].toUpperCase();
+    }
+    // 纯数字文件名：01.mkv / 3.mp4
+    const dot: number = base.lastIndexOf('.');
+    const hasExt: boolean = dot > 0 && base.length - dot <= 5;
+    const stem: string = hasExt ? base.substring(0, dot) : base;
+    if (/^\d{1,3}$/.test(stem)) {
+      return '第' + parseInt(stem, 10).toString() + '集';
+    }
+    return src;
   }
 
   /** 「夸克网盘 1」→「夸克网盘」；判断同族是否还有别的编号 */

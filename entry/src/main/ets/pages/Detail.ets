@@ -563,6 +563,7 @@ struct Detail {
         url: ep.url,
         title: this.name + ' · ' + ep.name,
         flag: line.name,
+        siteKey: this.siteKey,
         progId: this.siteKey + '_' + this.vodId + '_' + line.name + '_' + ep.name,
         isLive: false,
         eps: urls,
@@ -698,11 +699,71 @@ struct Detail {
     }).catch(() => {});
   }
 
-  private playLabel(): string {
-    if (this.lastEp.length > 0) {
-      return '继续观看 · ' + this.lastEp;
+  /**
+   * 集名的短版本。按钮、标题这类窄地方只放「第 N 集」这种有辨识度的部分。
+   * 长文件名（Drishyam.The.Conclusion.2026.2160p.NF.WEB-DL…mkv）没有辨识价值，返回空串，
+   * 由调用方决定是整段省掉还是退成「继续观看」。
+   */
+  private epShort(nm: string): string {
+    const src: string = nm === undefined || nm === null ? '' : nm;
+    if (src.length === 0) {
+      return '';
     }
-    return '播放';
+    const slash: number = Math.max(src.lastIndexOf('/'), src.lastIndexOf('\\'));
+    const base: string = slash >= 0 ? src.substring(slash + 1) : src;
+    // 第3集 / 第三集 / 第 12 话 / 第2期
+    const cn: RegExpExecArray | null = /第\s*[\d一二三四五六七八九十百零〇]+\s*[集话期回部]/.exec(base);
+    if (cn !== null) {
+      return cn[0].replace(/\s+/g, '');
+    }
+    const se: RegExpExecArray | null = /[Ss]\d{1,2}\s*[Ee]\d{1,4}/.exec(base);
+    if (se !== null) {
+      return se[0].replace(/\s+/g, '').toUpperCase();
+    }
+    const dot: number = base.lastIndexOf('.');
+    const hasExt: boolean = dot > 0 && base.length - dot <= 5;
+    const stem: string = hasExt ? base.substring(0, dot) : base;
+    if (/^\d{1,3}$/.test(stem)) {
+      return '第' + parseInt(stem, 10).toString() + '集';
+    }
+    // 没有扩展名、又短又干净的名字留着（正片 / HD / 预告）
+    if (!hasExt && stem.length <= 10) {
+      return stem;
+    }
+    return '';
+  }
+
+  private playLabel(): string {
+    if (this.lastEp.length === 0) {
+      return '播放';
+    }
+    const s: string = this.epShort(this.lastEp);
+    return s.length > 0 ? '继续观看 · ' + s : '继续观看';
+  }
+
+  /** 有历史就回到上次那集，找不到（换线路 / 集名变了）才退回第一集 */
+  private resumeEp(): VodEpisode | null {
+    const list: VodEpisode[] = this.eps();
+    if (list.length === 0) {
+      return null;
+    }
+    if (this.lastEp.length > 0) {
+      for (const e of list) {
+        if (e.name === this.lastEp) {
+          return e;
+        }
+      }
+      // 选集名改成「S01E01」这种短名后，旧历史里记的还是 S01E01.mkv：按短集号再对一次
+      const want: string = this.epShort(this.lastEp);
+      if (want.length > 0) {
+        for (const e of list) {
+          if (this.epShort(e.name) === want) {
+            return e;
+          }
+        }
+      }
+    }
+    return this.firstEp();
   }
 
   private firstEp(): VodEpisode | null {
@@ -1008,7 +1069,7 @@ struct Detail {
                 .scale({ x: this.focusId === 'play' ? 1.04 : 1, y: this.focusId === 'play' ? 1.04 : 1 })
                 .animation({ duration: 140 })
                 .onClick(() => {
-                  const ep: VodEpisode | null = this.firstEp();
+                  const ep: VodEpisode | null = this.resumeEp();
                   if (ep !== null) {
                     this.play(ep);
                   }
