@@ -5,5 +5,8 @@
   "main": "",
   "author": "",
   "license": "Apache-2.0",
-  "dependencies": {}
+  "dependencies": {
+    "libentry.so": "file:./src/main/cpp/types/libentry",
+    "libtvboxmpv.so": "file:./src/main/cpp/types/libtvboxmpv"
+  }
 }

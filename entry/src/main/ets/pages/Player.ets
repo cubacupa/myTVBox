@@ -23,6 +23,7 @@ import { SubFetch } from '../utils/SubFetch';
 import { SubRender, SubCue } from '../utils/SubRender';
 import { pushServer, PushedFile } from '../utils/PushServer';
 import { QrView } from '../components/QrView';
+import { MpvEngine } from '../utils/MpvEngine';
 
 /** 深于此才值得为续播等一整窗下载；更浅的进度直接从头播，体验更连贯 */
 const RESUME_MIN_MS: number = 5 * 60 * 1000;
@@ -290,6 +291,22 @@ struct Player {
   private localFd: number = -1;
   /** 轨道表报出的、本机解不了的音轨编码（如 E-AC3）；空 = 能正常出声 */
   private audioDeadCode: string = '';
+  /** 双引擎兜底：音轨本机 AVPlayer 解不了时改由 libmpv 接管（false = 纯 AVPlayer） */
+  private mpv: MpvEngine | null = null;
+  private mpvOn: boolean = false;
+  private mpvLoaded: boolean = false;
+  private mpvFailed: boolean = false;
+  private mpvStartTs: number = 0;
+  private mpvTarget: string = '';
+  /** 当前 AVPlayer 正在播的起播地址（本地路径或网络地址），运行时切 mpv 要用 */
+  private avTarget: string = '';
+  /** 冷启动时 surface 还没就绪：记下这次 mpv 起播请求，等 XComponent onLoad 再接 */
+  private pendingMpvOn: boolean = false;
+  private pendingMpvTarget: string = '';
+  private pendingMpvHeaders: Record<string, string> | null = null;
+  private pendingMpvStartMs: number = 0;
+  /** mpv 起播后要跳到的续播点（ms，0 = 从头） */
+  private mpvResumeMs: number = 0;
   /** 进度条在窗口里的左上角 x（vp）：纠正某些机型把 click 坐标给成全局/物理像素 */
   private barGlobalX: number = 0;
   /**
@@ -624,7 +641,181 @@ struct Player {
     }
     hilog.info(DOMAIN, TAG, 'audio dead by container: %{public}s', dead);
     this.audioDeadCode = dead;
-    this.showAudioWarn(dead);
+  }
+
+  /** 给 mpv 组请求头：网盘登记的 Cookie/UA/Referer 优先，其次嗅探到的 Referer；签名直链不带 */
+  private headersFor(url: string): Record<string, string> | null {
+    if (!PlayUrlResolver.isHttpUrl(url)) {
+      return null;
+    }
+    const ext: Record<string, string> | null = PlayHeaders.get(url);
+    if (ext !== null) {
+      return ext;
+    }
+    const ref: string = PlayUrlResolver.isSelfSigned(url) ? '' : sniffer.refererOf(url);
+    if (ref.length === 0) {
+      return null;
+    }
+    const hs: Record<string, string> = JSON.parse('{}') as Record<string, string>;
+    hs['Referer'] = ref;
+    return hs;
+  }
+
+  /**
+   * 交给 libmpv 起播（画面画进现有 XComponent 的 surface）。
+   * 返回 false = 内核没建起来，调用方退回 AVPlayer（只有画面没有声音）。
+   */
+  private startMpv(target: string, headers: Record<string, string> | null, startMs: number): boolean {
+    if (this.isLive || target.length === 0) {
+      return false;
+    }
+    const sid: string = this.surfaceId.length > 0
+      ? this.surfaceId : this.xcController.getXComponentSurfaceId();
+    if (sid.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'mpv: surface not ready');
+      return false;
+    }
+    // 同一个 surface 同时只能给一个渲染方：先放掉 AVPlayer
+    if (this.player !== null) {
+      this.releaseAvForMpv();
+    }
+    if (this.mpv === null) {
+      this.mpv = new MpvEngine();
+    }
+    const w: number = this.videoW > 0 ? this.videoW : 1920;
+    const h: number = this.videoH > 0 ? this.videoH : 1080;
+    if (!this.mpv.start(sid, w, h)) {
+      hilog.error(DOMAIN, TAG, 'mpv start failed, fallback to AVPlayer');
+      this.mpvFailed = true;
+      this.stopMpv();
+      return false;
+    }
+    const isLocal: boolean = target.startsWith('/');
+    this.localPath = isLocal ? target : '';
+    this.mpvTarget = target;
+    this.mpvResumeMs = startMs > 0 ? 0 : this.savedProgress;
+    const e: MpvEngine = this.mpv;
+    if (isLocal) {
+      // 稀疏预取文件：关流缓存、压住预读量，别越过后台下载水位读进零区
+      e.setOption('cache', 'no');
+      e.setOption('demuxer-max-bytes', '24MiB');
+      e.setOption('demuxer-readahead-secs', '10');
+    } else {
+      e.setOption('cache-secs', '20');
+    }
+    if (this.speedIdx > 0) {
+      e.setOption('speed', SPEEDS[this.speedIdx].toFixed(2));
+    }
+    if (startMs > 0) {
+      e.setOption('start', (startMs / 1000).toFixed(3));
+    }
+    this.gen++;
+    this.mpvOn = true;
+    this.mpvLoaded = false;
+    this.mpvStartTs = Date.now();
+    this.clearAudioWarn();
+    this.clearFreeze();
+    this.errMsg = '';
+    this.connecting = true;
+    this.started = true;
+    this.isPlaying = true;
+    this.wantPlaying = true;
+    this.playStartedTs = 0;
+    this.durTime = 0;
+    this.curTime = startMs;
+    this.bufferedMs = startMs;
+    this.subText = '';
+    this.clearWatchdog();
+    this.startTimer();
+    hilog.info(DOMAIN, TAG, 'mpv start target=%{public}s local=%{public}s start=%{public}d',
+      target.slice(0, 200), String(isLocal), startMs);
+    e.load(target, headers);
+    return true;
+  }
+
+  /** 切到 mpv 前放掉 AVPlayer，但保留 localPath（外挂字幕缓存键还要用） */
+  private releaseAvForMpv(): void {
+    const p: media.AVPlayer | null = this.player;
+    this.player = null;
+    this.gen++;
+    if (this.subTimer >= 0) {
+      clearTimeout(this.subTimer);
+      this.subTimer = -1;
+    }
+    this.disarmStallRecover();
+    this.clearWatchdog();
+    this.subTracks = [];
+    this.audTracks = [];
+    this.curSub = -1;
+    this.curAud = -1;
+    this.subSeen = false;
+    this.menuOn = false;
+    this.menuMode = '';
+    this.menuHover = '';
+    if (this.localFd >= 0) {
+      try {
+        fs.closeSync(this.localFd);
+      } catch (e) {
+      }
+      this.localFd = -1;
+    }
+    if (p !== null) {
+      try {
+        p.off('stateChange');
+        p.off('error');
+        p.off('subtitleUpdate');
+        p.off('bufferingUpdate');
+        p.off('timeUpdate');
+        p.off('durationUpdate');
+        p.off('videoSizeChange');
+        p.off('speedDone');
+        p.off('seekDone');
+      } catch (e) {
+      }
+      p.release().catch(() => {});
+    }
+    this.preparedReady = false;
+    this.started = false;
+    this.inited = false;
+    this.prepareCalled = false;
+    this.strategyReady = false;
+    this.surfaceFails = 0;
+    this.connecting = true;
+  }
+
+  private stopMpv(): void {
+    if (this.mpv !== null) {
+      this.mpv.destroy();
+      this.mpv = null;
+    }
+    this.mpvOn = false;
+    this.mpvLoaded = false;
+    this.mpvTarget = '';
+  }
+
+  /** mpv 起不来 / 起播超时：停掉内核，改回 AVPlayer 并挂上无声提示 */
+  private onMpvFail(reason: string): void {
+    if (!this.mpvOn) {
+      return;
+    }
+    hilog.warn(DOMAIN, TAG, 'mpv failed (%{public}s) at %{public}dms, fallback AVPlayer', reason, this.curTime);
+    const target: string = this.mpvTarget;
+    this.stopMpv();
+    this.mpvFailed = true;
+    this.mpvResumeMs = 0;
+    this.pendingSeek = false;
+    this.pendingJumpMs = -1;
+    this.connecting = true;
+    this.isPlaying = false;
+    if (this.audioDeadCode.length > 0) {
+      this.showAudioWarn(this.audioDeadCode);
+    }
+    if (target.length > 0) {
+      this.initPlayer(target);
+    } else {
+      this.errMsg = '播放内核起不来，返回重试';
+      this.connecting = false;
+    }
   }
 
   private async initPlayer(url: string): Promise<void> {
@@ -634,6 +825,28 @@ struct Player {
       this.connecting = false;
       this.errMsg = '播放地址不是 http(s) 链接，播放器无法识别：\n' + url;
       return;
+    }
+    this.avTarget = url;
+    // 无声音轨（E-AC3 / DTS / TrueHD）：优先交给 libmpv 双引擎兜底，起不来才退回 AVPlayer 挂提示
+    if (!this.isLive && this.audioDeadCode.length > 0) {
+      if (!this.mpvFailed) {
+        const hs: Record<string, string> | null = isLocal ? null : this.headersFor(url);
+        const sid: string = this.surfaceId.length > 0
+          ? this.surfaceId : this.xcController.getXComponentSurfaceId();
+        if (sid.length === 0) {
+          // 冷启动时预取比 XComponent onLoad 先完成：等 surface 回来再起 mpv
+          this.pendingMpvOn = true;
+          this.pendingMpvTarget = url;
+          this.pendingMpvHeaders = hs;
+          this.pendingMpvStartMs = 0;
+          hilog.info(DOMAIN, TAG, 'mpv deferred: surface not ready');
+          return;
+        }
+        if (this.startMpv(url, hs, 0)) {
+          return;
+        }
+      }
+      this.showAudioWarn(this.audioDeadCode);
     }
     try {
       // 换线路会重建播放器：用代次号让旧实例的异步回调全部失效
@@ -1100,6 +1313,10 @@ struct Player {
       // 记下编码，提示里要写清楚是哪一种
       hilog.info(DOMAIN, TAG, 'audio dead: %{public}s', audDead);
       this.audioDeadCode = audDead;
+      if (!this.mpvFailed && !this.isLive && this.avTarget.length > 0
+        && this.startMpv(this.avTarget, this.headersFor(this.avTarget), p.currentTime)) {
+        return;
+      }
       this.showAudioWarn(audDead);
     } else {
       this.audioDeadCode = '';
@@ -1838,6 +2055,15 @@ struct Player {
   }
 
   private releasePlayer(): void {
+    this.stopMpv();
+    this.pendingMpvOn = false;
+    this.pendingMpvTarget = '';
+    this.pendingMpvHeaders = null;
+    this.mpvResumeMs = 0;
+    this.mpvFailed = false;
+    this.pendingSeek = false;
+    this.pendingJumpMs = -1;
+    this.avTarget = '';
     const p = this.player;
     this.player = null;
     // 代次 +1：旧实例随后抛出的 stateChange / error 全部按过期丢弃
@@ -1898,6 +2124,8 @@ struct Player {
       }
       this.localFd = -1;
     }
+    // 本地文件的状态跟着句柄一起清，否则换到网络源后还留着上一片的路径
+    this.localPath = '';
   }
 
   /** 播起来之后记下这条线路，下次点同一频道直接用它 */
@@ -2168,8 +2396,83 @@ struct Player {
         } catch (e) {
           // 忽略瞬时异常
         }
+      } else if (this.mpvOn && this.mpv !== null) {
+        this.tickMpv();
       }
     }, 500) as number;
+  }
+
+  /** mpv 引擎的进度/状态轮询（500ms）：时间、起播确认、排队的跳转、播完 */
+  private tickMpv(): void {
+    const e: MpvEngine | null = this.mpv;
+    if (e === null) {
+      return;
+    }
+    try {
+      const tp: number = e.timePosMs();
+      const d: number = e.durationMs();
+      if (d > 0 && Math.abs(d - this.durTime) > 500) {
+        this.durTime = d;
+      }
+      if (tp > 0) {
+        this.curTime = tp;
+        if (!this.mpvLoaded) {
+          this.mpvLoaded = true;
+          hilog.info(DOMAIN, TAG, 'mpv playing %{public}d/%{public}d props: v=%{public}s a=%{public}s hw=%{public}s out=%{public}s',
+            tp, this.durTime, e.prop('video-codec'), e.prop('audio-codec'),
+            e.prop('hwdec-current'), e.prop('audio-out-params'));
+        }
+        if (this.connecting) {
+          this.connecting = false;
+          this.clearTune();
+          this.clearFreeze();
+          this.playStartedTs = Date.now();
+          this.rememberLine();
+        }
+        if (this.mpvResumeMs > 0 && !this.pendingSeek && this.durTime > 0) {
+          const r: number = this.mpvResumeMs;
+          this.mpvResumeMs = 0;
+          if (r > 3000 && r < this.durTime - 3000) {
+            hilog.info(DOMAIN, TAG, 'mpv resume -> %{public}d', r);
+            this.seekCached(r);
+          }
+        }
+        if (this.pendingJumpMs >= 0 && !this.pendingSeek) {
+          const j: number = this.pendingJumpMs;
+          this.pendingJumpMs = -1;
+          this.seekCached(j);
+        }
+        if (this.extCues.length > 0) {
+          const line: string = this.subOn ? SubRender.pick(this.extCues, this.curTime) : '';
+          if (line !== this.subText) {
+            this.subText = line;
+          }
+        }
+        if (this.bufferedMs < this.curTime) {
+          this.bufferedMs = this.curTime;
+        }
+      }
+      if (e.isEof()) {
+        if (this.isPlaying) {
+          this.isPlaying = false;
+        }
+        this.onCompleted();
+      } else if (!this.isLive && !this.connecting && this.isPlaying
+        && this.durTime > 0 && this.curTime >= this.durTime - 800) {
+        this.onCompleted();
+      }
+      if (this.connecting && !this.mpvLoaded) {
+        // 4 = 加载失败 / 5 = 重定向失败：不用等满 20 秒
+        const er: number = e.endReason();
+        if (er === 4 || er === 5) {
+          this.onMpvFail('load error ' + er);
+        } else if (Date.now() - this.mpvStartTs > 20000) {
+          this.onMpvFail('起播超时');
+        }
+      }
+    } catch (err) {
+      // 忽略瞬时异常
+    }
   }
 
   /**
@@ -2209,7 +2512,7 @@ struct Player {
    * 这里只负责发现：位置连续 3 秒不动就往后再 seek 一下，把播放器从零区里拽出来。
    */
   private checkVodStall(): void {
-    if (!this.isPlaying || this.durTime <= 0 || this.connecting ||
+    if (this.mpvOn || !this.isPlaying || this.durTime <= 0 || this.connecting ||
       this.pendingSeek || this.pendingJumpMs >= 0) {
       this.stallTicks = 0;
       this.stallPos = -1;
@@ -2304,7 +2607,7 @@ struct Player {
   }
 
   private tryPlay(): void {
-    if (this.started) {
+    if (this.started || this.mpvOn) {
       return;
     }
     if (!(this.preparedReady && this.surfaceReady && this.player)) {
@@ -2419,6 +2722,34 @@ struct Player {
   // ---------------- 播放控制 ----------------
 
   private togglePlay(): void {
+    if (this.mpvOn && this.mpv !== null) {
+      if (this.connecting) {
+        this.showTip('正在连接，请稍候…');
+        return;
+      }
+      if (this.isPlaying) {
+        this.wantPlaying = false;
+        this.mpv.pause(true);
+        this.isPlaying = false;
+        this.clearHide();
+        this.uiVisible = true;
+        this.showTip('已暂停');
+      } else {
+        this.wantPlaying = true;
+        if (this.mpv.isEof()) {
+          // keep-open 停在片尾：再点播放从头开始
+          this.mpv.seek(0);
+          this.curTime = 0;
+          this.bufferedMs = 0;
+          this.completedFired = false;
+        }
+        this.mpv.pause(false);
+        this.isPlaying = true;
+        this.showTip('继续播放');
+        this.scheduleHide();
+      }
+      return;
+    }
     if (!this.player) {
       return;
     }
@@ -2498,7 +2829,7 @@ struct Player {
   }
 
   private seekBy(delta: number): void {
-    if (!this.player || this.isLive) {
+    if ((!this.player && !this.mpvOn) || this.isLive) {
       return;
     }
     let t = this.curTime + delta;
@@ -2552,7 +2883,7 @@ struct Player {
     this.lastBarTapTs = now;
     // 借按钮点击的抑制窗口挡住冒泡，避免"跳完控制条立刻消失"
     this.lastBtnTapTs = now;
-    if (!this.player || this.durTime <= 0 || this.barWidth <= 0) {
+    if ((!this.player && !this.mpvOn) || this.durTime <= 0 || this.barWidth <= 0) {
       this.showTip('当前片源无法获取时长，暂不能跳转');
       return;
     }
@@ -2689,7 +3020,7 @@ struct Player {
    * 而是让预取直接对目标偏移发 Range 请求把那一窗拉下来。
    */
   private seekCached(t: number): boolean {
-    if (!this.player || this.isLive) {
+    if ((!this.player && !this.mpvOn) || this.isLive) {
       return false;
     }
     const total: number = LocalPrefetch.totalByte();
@@ -2706,15 +3037,46 @@ struct Player {
       return false;
     }
     this.pendingSeek = true;
+    this.isPlaying = false;
+    this.showTip('正在取这一段…', 60000);
+    const target: number = this.clampSeek(t);
+    if (this.mpvOn && this.mpv !== null) {
+      // mpv：先停住，窗口落地后直接 seek 回目标位置再恢复播放
+      this.mpv.pause(true);
+      LocalPrefetch.jumpTo(byte).then((ok: boolean) => {
+        this.pendingSeek = false;
+        this.clearTip();
+        if (!this.mpvOn || this.mpv === null) {
+          return;
+        }
+        let at: number = target;
+        if (!ok) {
+          at = this.clampSeek(this.durTime * LocalPrefetch.readyByte() / total - 5);
+          this.showTip('这一段取不到，先播到能放的位置');
+        }
+        this.mpv.seek(at);
+        this.curTime = at;
+        this.bufferedMs = at;
+        this.pendingJumpMs = -1;
+        this.markUserSeek();
+        if (this.wantPlaying) {
+          this.mpv.pause(false);
+          this.isPlaying = true;
+        }
+      });
+      return false;
+    }
     // 这一窗要下十几秒。旧位置继续播的话，播放器很快就会读到「还没下载」的零区：
     // 画面冻在最后一帧、声音却还在走，等下载追上才「突然跳过去」。
     // 所以先停住画面和声音，窗口落地后再在新位置重新起。
     // 标记豁免：这次暂停是内部行为，别让 paused 回调以为是要恢复的意外暂停。
+    const avp: media.AVPlayer | null = this.player;
+    if (avp === null) {
+      return false;
+    }
     this.internalPauseUntilTs = Date.now() + 10000;
-    this.player.pause().catch(() => {});
-    this.isPlaying = false;
+    avp.pause().catch(() => {});
     this.showTip('正在取这一段…', 60000);
-    const target: number = this.clampSeek(t);
     LocalPrefetch.jumpTo(byte).then((ok: boolean) => {
       this.pendingSeek = false;
       this.clearTip();
@@ -2747,6 +3109,14 @@ struct Player {
    * 所以统一走这里：正在播就立刻落，否则留给 stateChange 的 playing 分支。
    */
   private queueJump(targetMs: number): void {
+    if (this.mpvOn && this.mpv !== null) {
+      if (this.mpvLoaded) {
+        this.doSeek(targetMs);
+      } else {
+        this.pendingJumpMs = targetMs;
+      }
+      return;
+    }
     const p: media.AVPlayer | null = this.player;
     if (p !== null) {
       let st: string = '';
@@ -2766,6 +3136,14 @@ struct Player {
   /** 真正落 seek 的唯一出口：顺带把 curTime 与缓冲豁免一起更新 */
   private doSeek(t: number): void {
     const target: number = this.clampSeek(t);
+    if (this.mpvOn && this.mpv !== null) {
+      this.mpv.seek(target);
+      this.curTime = target;
+      this.bufferedMs = target;
+      this.markUserSeek();
+      hilog.info(DOMAIN, TAG, 'mpv seek req %{public}d', target);
+      return;
+    }
     const p: media.AVPlayer | null = this.player;
     if (p === null) {
       return;
@@ -2922,6 +3300,10 @@ struct Player {
 
   private applySpeed(): void {
     const s = SPEEDS[this.speedIdx];
+    if (this.mpvOn && this.mpv !== null) {
+      this.mpv.setSpeed(s);
+      return;
+    }
     if (!this.player || !this.preparedReady) {
       // prepared 之前调 setSpeed 会抛 5400102，先记下来等 prepared 落地
       this.pendingSpeed = s;
@@ -3049,6 +3431,9 @@ struct Player {
       clearInterval(this.timer);
       this.timer = -1;
     }
+    this.stopMpv();
+    this.pendingMpvOn = false;
+    this.mpvFailed = false;
     if (this.player) {
       this.player.release().catch(() => {});
       this.player = null;
@@ -3377,6 +3762,22 @@ struct Player {
           }
           this.surfaceId = sid;
           this.surfaceReady = sid.length > 0;
+          if (this.pendingMpvOn && sid.length > 0) {
+            this.pendingMpvOn = false;
+            const pt: string = this.pendingMpvTarget;
+            const phs: Record<string, string> | null = this.pendingMpvHeaders;
+            const psm: number = this.pendingMpvStartMs;
+            this.pendingMpvTarget = '';
+            this.pendingMpvHeaders = null;
+            if (this.startMpv(pt, phs, psm)) {
+              return;
+            }
+            if (this.audioDeadCode.length > 0) {
+              this.showAudioWarn(this.audioDeadCode);
+            }
+            this.initPlayer(pt);
+            return;
+          }
           this.attachSurfaceAndPrepare();
           if (this.player && this.preparedReady) {
             try {
