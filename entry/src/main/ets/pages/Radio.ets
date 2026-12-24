@@ -350,7 +350,9 @@ struct RadioPage {
       // 别抢在出声之前就写「正在播放」：状态位先挂「正在连接」，
       // 引擎真的进 playing 才由 onPlayerState 换回来（节奏方块也跟着它起跳）
       this.stateText = '正在连接';
-      this.player.open(s.streams, this.vol, true).catch(() => {});
+      this.player.open(s.streams, this.vol, true).catch((e: Error) => {
+        hilog.info(0x0000, 'TVBOX_RADIO', '%{public}s', 'open threw: ' + e.message);
+      });
       this.playing = true;
       RadioStore.markPlayed(s.sid);
       this.syncCounts();
@@ -878,6 +880,10 @@ struct RadioPage {
 
   private fmtOf(s: RadioStation): string {
     for (const u of s.streams) {
+      // 日本台是 radiko 的 HLS，真实地址播放时才换出来，这里按 HLS 标
+      if (u.indexOf('radiko://') === 0) {
+        return 'HLS';
+      }
       if (u.indexOf('.m3u8') >= 0) {
         return 'HLS';
       }
