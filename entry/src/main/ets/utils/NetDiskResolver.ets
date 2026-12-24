@@ -1981,8 +1981,7 @@ export class NetDiskResolver {
       return out;
     }
 
-    // 1) 分享目录。分集地址带 tvbox_dir 时直接读那一层，
-    //    否则根目录只有一个文件夹就进一层（分享方习惯把整部剧套在一个文件夹里）
+    // 1) 分享目录：根下可能套多层文件夹（/剧名/S01/集.mkv），逐层递归收集视频
     const data: Record<string, Object> | null = await NetDiskResolver.bdWxData(surl, pwd, '', ck);
     if (data === null) {
       out.err = '这条分享打不开，可能已失效';
@@ -1995,39 +1994,13 @@ export class NetDiskResolver {
     // URL-safe base64 换回标准 base64，签名才算得对
     const seckey: string = textOf(data, 'seckey').split('-').join('+')
       .split('~').join('=').split('_').join('/');
-    let list: Object[] = arrOf(data, 'list');
-    const dirM: RegExpMatchArray | null = pageUrl.match(/#tvbox_dir=([^&\s]+)/);
-    if (dirM !== null) {
-      const dir: string = decodeURIComponent(dirM[1]);
-      const sub: Record<string, Object> | null = await NetDiskResolver.bdWxData(surl, pwd, dir, ck);
-      if (sub === null) {
-        out.err = '百度分享目录读取失败';
-        return out;
-      }
-      list = arrOf(sub, 'list');
-    } else if (list.length === 1) {
-      const only = asRec(list[0]);
-      if (isDirOf(only)) {
-        const path: string = textOf(only, 'path');
-        const sub: Record<string, Object> | null = await NetDiskResolver.bdWxData(surl, pwd, path, ck);
-        if (sub !== null) {
-          log('百度分享是文件夹，进一层：' + path);
-          list = arrOf(sub, 'list');
-        }
-      }
-    }
 
     // 2) 挑视频：与 expand 同序（按文件名排序后取第 N 个）
     const vids: Record<string, Object>[] = [];
-    for (const it of list) {
-      const o = asRec(it);
-      if (o === null || isDirOf(o)) {
-        continue;
-      }
-      if (!VID_RE.test(textOf(o, 'server_filename'))) {
-        continue;
-      }
-      vids.push(o);
+    const walked: boolean = await NetDiskResolver.bdWalk(surl, pwd, arrOf(data, 'list'), ck, 0, vids);
+    if (!walked) {
+      out.err = '百度分享目录读取失败';
+      return out;
     }
     if (vids.length === 0) {
       out.err = '分享里没找到视频文件';
@@ -2112,9 +2085,13 @@ export class NetDiskResolver {
       '&dir=' + encodeURIComponent(dir) +
       '&root=' + (dir.length === 0 ? '1' : '0') +
       '&pwd=' + encodeURIComponent(pwd) + '&page=1&num=100&order=time';
-    const r: Record<string, Object> | null = await NetDiskResolver.bdPost(
-      BD_HOST + '/share/wxlist?channel=weixin&version=2.2.2&clienttype=25&web=1',
-      form, ck, BD_HOST + '/disk/home');
+    const url: string = BD_HOST + '/share/wxlist?channel=weixin&version=2.2.2&clienttype=25&web=1';
+    let r: Record<string, Object> | null = await NetDiskResolver.bdPost(url, form, ck, BD_HOST + '/disk/home');
+    // -130 偶发（同一链接过一下再请求就正常），隔一下重试一次再判死
+    if (r !== null && numOf(r, 'errno', -1) === -130) {
+      await NetDiskResolver.sleep(400);
+      r = await NetDiskResolver.bdPost(url, form, ck, BD_HOST + '/disk/home');
+    }
     if (r === null || numOf(r, 'errno', -1) !== 0) {
       if (r !== null) {
         const eno: number = numOf(r, 'errno', -1);
@@ -2163,6 +2140,50 @@ export class NetDiskResolver {
     return out;
   }
 
+  /**
+   * 百度分享目录递归收集视频（多层文件夹：/剧名/S01/集.mkv）。
+   * 本层有视频就到此为止；本层全是目录才往下钻，最多 4 层、400 个文件。
+   * 返回 false = 某一层读取失败（区分「空」和「读不到」，上层才能决定留不留重试）。
+   */
+  private static async bdWalk(surl: string, pwd: string, list: Object[], ck: string,
+    depth: number, out: Record<string, Object>[]): Promise<boolean> {
+    if (depth > 3 || out.length >= 400) {
+      return true;
+    }
+    const dirs: Record<string, Object>[] = [];
+    let vids: number = 0;
+    for (const it of list) {
+      const o = asRec(it);
+      if (o === null) {
+        continue;
+      }
+      if (isDirOf(o)) {
+        dirs.push(o);
+      } else if (VID_RE.test(textOf(o, 'server_filename'))) {
+        out.push(o);
+        vids++;
+      }
+    }
+    if (vids > 0 || dirs.length === 0 || dirs.length > 6) {
+      return true;
+    }
+    for (const d of dirs) {
+      const path: string = textOf(d, 'path');
+      if (path.length === 0) {
+        continue;
+      }
+      const sub: Record<string, Object> | null = await NetDiskResolver.bdWxData(surl, pwd, path, ck);
+      if (sub === null) {
+        return false;
+      }
+      const ok: boolean = await NetDiskResolver.bdWalk(surl, pwd, arrOf(sub, 'list'), ck, depth + 1, out);
+      if (!ok) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** 摊开分享里的视频名（与 baidu() 同序），用于把一条分享拆成分集 */
   private static async baiduVideos(pageUrl: string): Promise<string[]> {
     const surl: string = NetDiskResolver.bdSurl(pageUrl);
@@ -2184,27 +2205,14 @@ export class NetDiskResolver {
       }
       return [];
     }
-    let list: Object[] = arrOf(data, 'list');
-    if (list.length === 1) {
-      const only = asRec(list[0]);
-      if (isDirOf(only)) {
-        const sub: Record<string, Object> | null = await NetDiskResolver.bdWxData(surl, pwd,
-          textOf(only, 'path'), ck);
-        if (sub !== null) {
-          list = arrOf(sub, 'list');
-        }
-      }
+    const vids: Record<string, Object>[] = [];
+    const walked: boolean = await NetDiskResolver.bdWalk(surl, pwd, arrOf(data, 'list'), ck, 0, vids);
+    if (!walked) {
+      return [];
     }
     const names: string[] = [];
-    for (const it of list) {
-      const o = asRec(it);
-      if (o === null || isDirOf(o)) {
-        continue;
-      }
-      const n: string = textOf(o, 'server_filename');
-      if (VID_RE.test(n)) {
-        names.push(n);
-      }
+    for (const v of vids) {
+      names.push(textOf(v, 'server_filename'));
     }
     names.sort();
     return names;
