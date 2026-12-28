@@ -1,0 +1,39 @@
+name: Update radio EPG
+
+on:
+  schedule:
+    # 每 6 小时一次（UTC 00:17 / 06:17 / 12:17 / 18:17）
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-epg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build radio/epg.json
+        run: python3 scripts/update_epg.py --out radio/epg.json
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add radio/epg.json
+          if git diff --cached --quiet; then
+            echo "epg.json 没有变化"
+          else
+            git commit -m "chore(radio): 自动更新节目单"
+            git push
+          fi
+
+      - name: Purge jsDelivr cache
+        run: |
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/radio/epg.json" || true
