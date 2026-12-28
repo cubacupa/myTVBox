@@ -342,6 +342,15 @@ def main():
             print(f"! 读取电台表失败（不筛频道）：{e}", file=sys.stderr)
     print(f"· 电台表：{len(station_names)} 个台名")
 
+    # 读一下现有输出：某一路抓失败时沿用旧文件里的那一半，不要把已有节目单清空
+    out = Path(args.out)
+    old = {}
+    if out.exists():
+        try:
+            old = json.loads(out.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print(f"! 现有 {out} 解析失败，忽略：{e}", file=sys.stderr)
+
     try:
         epg = load_cooltv(args.cooltv_json)
         ch = build_ch(epg, station_names, now_ms)
@@ -357,6 +366,21 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"! Radiko 拉取/解析失败：{e}", file=sys.stderr)
 
+    if not ch:
+        old_ch = old.get("ch") or []
+        if old_ch:
+            ch = old_ch
+            print(f"::warning title=EPG::cooltv 没有拿到数据，沿用旧文件里的 {len(ch)} 个普通台")
+        else:
+            print("! cooltv 没拿到数据，且没有旧的 ch 可沿用", file=sys.stderr)
+
+    if not jp:
+        old_jp = old.get("jp") or {}
+        if old_jp:
+            jp = old_jp
+            dates = old.get("dates") or dates
+            print(f"::warning title=EPG::Radiko 没有拿到数据，沿用旧文件里的 {len(jp)} 个日本台")
+
     if not ch and not jp:
         print("! 两边都没拿到数据，保留原文件不覆盖", file=sys.stderr)
         return 1
@@ -370,7 +394,6 @@ def main():
         "jp": jp,
     }
     text = dump_doc(doc)
-    out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
