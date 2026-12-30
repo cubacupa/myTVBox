@@ -7,13 +7,17 @@
 | `../scripts/update_epg.py` | 重新抓取 cooltv + Radiko 官方节目表并生成 `epg.json` |
 | `models/haas-ja-v1.5-decoder.int8.onnx` | Haas-ja-v1.5 int8 的 decoder（固定 `mode=0`，自带 sherpa-onnx 原生库才认；由 App 仓库 `tools/fix_haas_decoder.py` 生成） |
 | `models/silero_vad.onnx` | Silero VAD，日语离线识别用 |
+| `models/zh/` | 中英流式 zipformer（tokens / decoder / joiner + encoder 切成的 `.p1`/`.p2` 两段，App 下载后拼回 `encoder-epoch-99-avg-1.int8.onnx`；encoder 32.6MB 超过 jsDelivr 20MB 单文件上限才切开） |
 
 ## 听写模型（App 内按需下载）
 
-MyRadioBox 发布包默认不带日语模型；设置页「听写模型 → 日语模型」二选一：
+MyRadioBox 发布包默认不带听写模型；设置页「听写模型」里：
 
-- **Haas（准，625MB）**：`asr/Haas-ja-v1.5-int8/`，encoder/joiner/tokens 来自 `csukuangfj/sherpa-onnx-nemo-haas-ja-v1.5-int8`（hf-mirror 优先），decoder 和 VAD 来自本仓库 `models/`。
-- **Moonshine（省，72MB）**：`asr/ja/`，来自 `csukuangfj2/sherpa-onnx-moonshine-tiny-ja-quantized-2026-02-27` + 本仓库 VAD。
+- **中英（流式，50MB）**：`asr/zh/`，tokens / decoder / joiner 与切片的 encoder 均来自本仓库 `models/zh/`。
+- **Haas（准，660MB）**：`asr/Haas-ja-v1.5-int8/`，encoder/joiner/tokens 来自 `csukuangfj/sherpa-onnx-nemo-haas-ja-v1.5-int8`（hf-mirror 优先），decoder 和 VAD 来自本仓库 `models/`。
+- **Moonshine（省，73MB）**：`asr/ja/`，来自 `csukuangfj2/sherpa-onnx-moonshine-tiny-ja-quantized-2026-02-27` + 本仓库 VAD。
+
+体积均按十进制 MB 计（与 App 内进度显示一致）。
 
 ## epg.json 结构
 
