@@ -5,6 +5,15 @@
 | `stations.json` | 电台表（MyRadioBox 内置默认电台源） |
 | `epg.json` | 节目单：中国/国际/美国台 + Radiko 日本台，合并成一份。App 默认从 `https://cdn.jsdelivr.net/gh/cubacupa/myTVBox@main/radio/epg.json` 拉取 |
 | `../scripts/update_epg.py` | 重新抓取 cooltv + Radiko 官方节目表并生成 `epg.json` |
+| `models/haas-ja-v1.5-decoder.int8.onnx` | Haas-ja-v1.5 int8 的 decoder（固定 `mode=0`，自带 sherpa-onnx 原生库才认；由 App 仓库 `tools/fix_haas_decoder.py` 生成） |
+| `models/silero_vad.onnx` | Silero VAD，日语离线识别用 |
+
+## 听写模型（App 内按需下载）
+
+MyRadioBox 发布包默认不带日语模型；设置页「听写模型 → 日语模型」二选一：
+
+- **Haas（准，625MB）**：`asr/Haas-ja-v1.5-int8/`，encoder/joiner/tokens 来自 `csukuangfj/sherpa-onnx-nemo-haas-ja-v1.5-int8`（hf-mirror 优先），decoder 和 VAD 来自本仓库 `models/`。
+- **Moonshine（省，72MB）**：`asr/ja/`，来自 `csukuangfj2/sherpa-onnx-moonshine-tiny-ja-quantized-2026-02-27` + 本仓库 VAD。
 
 ## epg.json 结构
 
